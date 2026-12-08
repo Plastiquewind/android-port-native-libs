@@ -342,15 +342,19 @@ void flush_mapping(const Mapping &m) {
   if(m.readonly)return;auto *source=memory<const uint8_t>(m.guest,size_t(m.slice_pitch)*(m.slices-1)+size_t(m.row_pitch)*(m.rows-1)+m.row_bytes);
   for(uint32_t z=0;z<m.slices;++z)for(uint32_t y=0;y<m.rows;++y)memcpy(m.native+size_t(z)*m.slice_pitch+size_t(y)*m.row_pitch,source+size_t(z)*m.slice_pitch+size_t(y)*m.row_pitch,m.row_bytes);
 }
+/* A buffer lock drops D3DLOCK_READONLY. Windows hands a managed or system-memory buffer's own memory to the lock,
+ * so a game that fills a buffer under a read-only lock (some do, for their static meshes) still gets its data drawn.
+ * Here the guest writes a copy: it must go back, and the native lock must not be read-only either, or DXVK keeps
+ * the buffer as it was (zeros) and the meshes vanish. */
 uint32_t buffer_lock(Context &c,bool unlock) {
   auto key=std::make_pair(c.self,0u);bool vertex=c.kind==Kind::IDirect3DVertexBuffer9;
   if(unlock){auto it=mappings.find(key);if(it==mappings.end())return D3DERR_INVALIDCALL;flush_mapping(it->second);HRESULT hr=vertex?static_cast<IDirect3DVertexBuffer9*>(c.self)->Unlock():static_cast<IDirect3DIndexBuffer9*>(c.self)->Unlock();if(SUCCEEDED(hr)){void_dxvk_guest_free(it->second.guest);mappings.erase(it);}return hr;}
   if(mappings.count(key))return D3DERR_INVALIDCALL;auto *out=memory<uint32_t>(c.a[2],1,true);if(!out)return D3DERR_INVALIDCALL;*out=0;
   uint32_t total=0;if(vertex){D3DVERTEXBUFFER_DESC d;HRESULT hr=static_cast<IDirect3DVertexBuffer9*>(c.self)->GetDesc(&d);if(FAILED(hr))return hr;total=d.Size;}else{D3DINDEXBUFFER_DESC d;HRESULT hr=static_cast<IDirect3DIndexBuffer9*>(c.self)->GetDesc(&d);if(FAILED(hr))return hr;total=d.Size;}
-  uint32_t offset=c.a[0],length=c.a[1]?c.a[1]:total-offset;if(offset>total||length>total-offset||!length)return D3DERR_INVALIDCALL;
-  void *p=nullptr;HRESULT hr=vertex?static_cast<IDirect3DVertexBuffer9*>(c.self)->Lock(offset,c.a[1],&p,c.a[3]):static_cast<IDirect3DIndexBuffer9*>(c.self)->Lock(offset,c.a[1],&p,c.a[3]);
+  uint32_t offset=c.a[0],flags=c.a[3]&~uint32_t(D3DLOCK_READONLY),length=c.a[1]?c.a[1]:total-offset;if(offset>total||length>total-offset||!length)return D3DERR_INVALIDCALL;
+  void *p=nullptr;HRESULT hr=vertex?static_cast<IDirect3DVertexBuffer9*>(c.self)->Lock(offset,c.a[1],&p,flags):static_cast<IDirect3DIndexBuffer9*>(c.self)->Lock(offset,c.a[1],&p,flags);
   if(SUCCEEDED(hr)){
-    try{auto m=map_memory(p,length,length,length,1,1,c.a[3]);retain_mapping(key,m);*out=m.guest;}
+    try{auto m=map_memory(p,length,length,length,1,1,flags);retain_mapping(key,m);*out=m.guest;}
     catch(...){HRESULT rollback=vertex?static_cast<IDirect3DVertexBuffer9*>(c.self)->Unlock():static_cast<IDirect3DIndexBuffer9*>(c.self)->Unlock();if(FAILED(rollback))void_dxvk_host_log("native buffer Unlock rollback failed");throw;}
   }return hr;
 }

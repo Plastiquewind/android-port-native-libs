@@ -60,8 +60,13 @@ def main():
             dispatch.append(f"case {slot}: return {call};")
         dispatch.append("default: break;}break;")
         special.append("default: break;}break;")
+    # The 64-bit guest's host side needs only the shape of each interface: its dispatch is one generic thunk.
+    slots64 = ["/* Generated: the D3D9 interfaces as the 64-bit guest sees them (name, slot count). */",
+               "static const struct { const char *name; int count; } dxvk64_interfaces[] = {"]
+    slots64 += [f'    {{"{interface}", {len(methods[interface])}}},' for interface in INTERFACES]
+    slots64 += ["};"]
     OUT.mkdir(parents=True, exist_ok=True)
-    for name, value in [("guest_methods.inc", "\n".join(c)), ("bridge_metadata.inc", "\n".join(cpp)), ("bridge_dispatch.inc", "\n".join(dispatch)), ("bridge_special_names.inc", "\n".join(special))]:
+    for name, value in [("guest_slots64.inc", "\n".join(slots64)), ("guest_methods.inc", "\n".join(c)), ("bridge_metadata.inc", "\n".join(cpp)), ("bridge_dispatch.inc", "\n".join(dispatch)), ("bridge_special_names.inc", "\n".join(special))]:
         path=OUT/name; data=(value+"\n").encode()
         if not path.exists() or path.read_bytes()!=data:path.write_bytes(data)
     (OUT/"bridge_slots.json").write_text(json.dumps({interface:[{'name':name,'result':result,'arguments':arguments}for result,name,arguments in items]for interface,items in methods.items()},indent=2)+"\n")

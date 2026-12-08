@@ -342,7 +342,12 @@ cpp_args = ['-fPIC', '{prefix_map}']
         for path in includes:
             command.extend(["-I", path])
         run([*command, "-c", bridge, "-o", OUT / "bridge.o"])
-        run([LLVM / "llvm-ar.exe", "rcs", OUT / "libport_dxvk.a", OUT / "bridge.o"])
+        objects = [OUT / "bridge.o"]
+        bridge64 = ROOT / "dxvk/bridge64.cpp"                      # the same boundary for a 64-bit guest
+        if bridge64.exists():
+            run([*command, "-c", bridge64, "-o", OUT / "bridge64.o"])
+            objects.append(OUT / "bridge64.o")
+        run([LLVM / "llvm-ar.exe", "rcs", OUT / "libport_dxvk.a", *objects])
     write(OUT / "libc++_shared.so", (NDK / "toolchains/llvm/prebuilt/windows-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so").read_bytes())
     outputs = [p for p in [OUT / "libdxvk_d3d9.so", OUT / "libport_dxvk.a", OUT / "libc++_shared.so"] if p.exists()]
     receipt = {"upstream": "https://github.com/doitsujin/dxvk", "revision": REVISION, "target": "aarch64-linux-android29", "ndk": "27.2.12479018",
