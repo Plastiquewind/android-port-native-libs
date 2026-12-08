@@ -142,6 +142,10 @@ def main():
                 "            if (clipPlaneEnabled && !reported.exchange(true))\n"
                 "              Logger::info(\"D3D9: user clip planes enabled; vertex shaders with clip distances in use\");\n"
                 "          }\n")
+        # Android stops an app by killing its process, so a buffered log file loses everything after
+        # its first block. Each line goes to the file at once.
+        replace(WORK / "src/util/log/log.cpp", "        if (m_fileStream)\n          m_fileStream << adjusted;\n",
+                "        if (m_fileStream) {\n          m_fileStream << adjusted;\n          m_fileStream.flush();\n        }\n")
         # Occlusion query pools: PowerVR's proprietary driver loses sample counts in a 16384-entry pool
         # and starts a new render (store and reload of every attachment) whenever a query uses another
         # pool than the query before it. 4096-entry pools there, and handles come from one pool until it
