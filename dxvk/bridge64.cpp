@@ -336,6 +336,11 @@ Mapping map_memory(void *native,uint32_t pitch,uint32_t slice,uint32_t bytes,uin
   }catch(...){void_dxvk64_guest_free(guest);throw;}
   return m;
 }
+Mapping map_discard(void *native,uint32_t length) {
+  if(!native||!length)throw std::runtime_error("invalid native lock geometry");
+  uint64_t guest=void_dxvk64_guest_alloc(length);if(!guest)throw std::bad_alloc();
+  return Mapping{guest,static_cast<uint8_t*>(native),length,length,length,1,1,false};
+}
 void retain_mapping(const std::pair<void*,uint32_t> &key,const Mapping &m) {
   try {if(!mappings.emplace(key,m).second)throw std::runtime_error("duplicate native lock");}
   catch(...){void_dxvk64_guest_free(m.guest);throw;}
@@ -356,7 +361,8 @@ uint32_t buffer_lock(Context &c,bool unlock) {
   uint32_t offset=uint32_t(c.a[0]),size=uint32_t(c.a[1]),flags=uint32_t(c.a[3])&~uint32_t(D3DLOCK_READONLY),length=size?size:total-offset;if(offset>total||length>total-offset||!length)return D3DERR_INVALIDCALL;
   void *p=nullptr;HRESULT hr=vertex?static_cast<IDirect3DVertexBuffer9*>(c.self)->Lock(offset,size,&p,flags):static_cast<IDirect3DIndexBuffer9*>(c.self)->Lock(offset,size,&p,flags);
   if(SUCCEEDED(hr)){
-    try{auto m=map_memory(p,length,length,length,1,1,flags);retain_mapping(key,m);*out=m.guest;}
+    /* D3DLOCK_DISCARD leaves the contents undefined: skip reading the old ones back from (uncached) GPU memory. */
+    try{auto m=(flags&D3DLOCK_DISCARD)?map_discard(p,length):map_memory(p,length,length,length,1,1,flags);retain_mapping(key,m);*out=m.guest;}
     catch(...){HRESULT rollback=vertex?static_cast<IDirect3DVertexBuffer9*>(c.self)->Unlock():static_cast<IDirect3DIndexBuffer9*>(c.self)->Unlock();if(FAILED(rollback))void_dxvk64_host_log("native buffer Unlock rollback failed");throw;}
   }return hr;
 }
