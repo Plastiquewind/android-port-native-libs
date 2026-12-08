@@ -92,6 +92,56 @@ def main():
                 "#if defined(DXVK_WSI_ANDROID)\n"
                 "    enabled.core.features.textureCompressionBC = supported.core.features.textureCompressionBC;\n"
                 "#else\n    enabled.core.features.textureCompressionBC = VK_TRUE;\n#endif")
+        # Every D3D9 vertex shader writes six clip distances, enabled or not, and on tilers each
+        # vertex output costs bandwidth: a geometry-heavy pass took twice as long with them. Each
+        # vertex shader is also compiled without them, and that variant is bound while
+        # D3DRS_CLIPPLANEENABLE is 0 (disabled planes give a distance of 0, which clips nothing).
+        replace(WORK / "src/dxso/dxso_options.h", "    bool invariantPosition;\n",
+                "    bool invariantPosition;\n\n"
+                "    /// No clip distance outputs: the variant bound while no user clip plane is enabled\n"
+                "    bool noClipDistances = false;\n")
+        replace(WORK / "src/dxso/dxso_compiler.cpp", "  void DxsoCompiler::emitVsClipping() {\n",
+                "  void DxsoCompiler::emitVsClipping() {\n"
+                "    if (m_moduleInfo.options.noClipDistances) {\n"
+                "      if (m_moduleInfo.options.invariantPosition && m_vs.oPos.id)\n"
+                "        m_module.decorate(m_vs.oPos.id, spv::DecorationInvariant);\n"
+                "      return;\n    }\n\n")
+        replace(WORK / "src/d3d9/d3d9_shader.h", "    Rc<DxvkShader> GetShader() const {\n      return m_shader;\n    }\n",
+                "    Rc<DxvkShader> GetShader() const {\n      return m_shader;\n    }\n\n"
+                "    Rc<DxvkShader> GetShader(bool clipping) const {\n"
+                "      return clipping || m_shaderNoClip == nullptr ? m_shader : m_shaderNoClip;\n    }\n")
+        replace(WORK / "src/d3d9/d3d9_shader.h", "    Rc<DxvkShader>        m_shader;\n",
+                "    Rc<DxvkShader>        m_shader;\n    Rc<DxvkShader>        m_shaderNoClip;\n")
+        replace(WORK / "src/d3d9/d3d9_shader.cpp", "    m_shader->setShaderKey(Key);\n",
+                "    m_shader->setShaderKey(Key);\n\n"
+                "    if (ShaderStage == VK_SHADER_STAGE_VERTEX_BIT) {\n"
+                "      DxsoModuleInfo noClipInfo = *pDxsoModuleInfo;\n"
+                "      noClipInfo.options.noClipDistances = true;\n"
+                "      m_shaderNoClip = pModule->compile(noClipInfo, name + \"_noclip\", AnalysisInfo, constantLayout);\n"
+                "      // A key of its own, so caches keyed by shader never hand out the other variant.\n"
+                "      std::vector<uint8_t> keyData(reinterpret_cast<const uint8_t*>(pShaderBytecode),\n"
+                "        reinterpret_cast<const uint8_t*>(pShaderBytecode) + bytecodeLength);\n"
+                "      keyData.push_back(uint8_t('N'));\n"
+                "      m_shaderNoClip->setShaderKey(DxvkShaderKey(ShaderStage, Sha1Hash::compute(keyData.data(), keyData.size())));\n"
+                "    }\n")
+        replace(WORK / "src/d3d9/d3d9_shader.cpp", "    pDevice->GetDXVKDevice()->registerShader(m_shader);\n",
+                "    pDevice->GetDXVKDevice()->registerShader(m_shader);\n"
+                "    if (m_shaderNoClip != nullptr)\n      pDevice->GetDXVKDevice()->registerShader(m_shaderNoClip);\n")
+        replace(WORK / "src/d3d9/d3d9_device.cpp",
+                "  const D3D9CommonShader*                 pShaderModule) {\n    auto shader = pShaderModule->GetShader();\n",
+                "  const D3D9CommonShader*                 pShaderModule) {\n"
+                "    auto shader = ShaderStage == DxsoProgramType::VertexShader\n"
+                "      ? pShaderModule->GetShader(IsClipPlaneEnabled())\n"
+                "      : pShaderModule->GetShader();\n")
+        replace(WORK / "src/d3d9/d3d9_device.cpp",
+                "          if (clipPlaneEnabled != oldClipPlaneEnabled)\n            m_flags.set(D3D9DeviceFlag::DirtyFFVertexShader);\n",
+                "          if (clipPlaneEnabled != oldClipPlaneEnabled) {\n"
+                "            m_flags.set(D3D9DeviceFlag::DirtyFFVertexShader);\n"
+                "            m_flags.set(D3D9DeviceFlag::DirtyProgVertexShader);\n"
+                "            static std::atomic<bool> reported = { false };\n"
+                "            if (clipPlaneEnabled && !reported.exchange(true))\n"
+                "              Logger::info(\"D3D9: user clip planes enabled; vertex shaders with clip distances in use\");\n"
+                "          }\n")
         # Occlusion query pools: PowerVR's proprietary driver loses sample counts in a 16384-entry pool
         # and starts a new render (store and reload of every attachment) whenever a query uses another
         # pool than the query before it. 4096-entry pools there, and handles come from one pool until it

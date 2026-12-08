@@ -58,4 +58,5 @@ python -m unittest tests.test_dxvk_elements tests.test_dxvk_scaled_spirv
 ```
 
 They compile the production overlays on Windows (Visual Studio's clang) and cross-compile them for Android. The
-`*_gpu` fixtures run on a device over adb.
+`*_gpu` fixtures run on a device over adb. So does `tests.test_dxvk_clip_variant`, which compiles a vertex shader with the built DXSO compiler
+with and without clip distances; set `PORT_TEST_ANDROID` to the device's adb serial for these.
