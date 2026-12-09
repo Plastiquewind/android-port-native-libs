@@ -1,0 +1,33 @@
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index e9c7454..fec910e 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -366,6 +366,18 @@ tu6_emit_flushes(struct tu_cmd_buffer *cmd_buffer,
+    if (TU_DEBUG(FLUSHALL))
+       flushes |= TU_CMD_FLAG_ALL_CLEAN | TU_CMD_FLAG_ALL_INVALIDATE;
+ 
++   /* A7XX and later: wait for the CP's own memory writes and for CP_ME before
++    * every draw and flush point. On an Adreno 740 (a7xx_gen2), without these a
++    * draw can read data the CP has not finished writing: geometry flickers and
++    * stretches ("vertex explosions") in D3D9 games through DXVK, while the same
++    * frames are correct with both waits in place. They leave the 3D pipeline
++    * running; a WAIT_FOR_IDLE per draw also hid the bug but cost ~7% GPU time
++    * and exposed a lost-fence freeze. A6XX does not show the bug and is left
++    * as it was: the waits slowed a CPU-bound game there.
++    */
++   if (CHIP >= A7XX)
++      flushes |= TU_CMD_FLAG_WAIT_MEM_WRITES | TU_CMD_FLAG_WAIT_FOR_ME;
++
+    if (TU_DEBUG(SYNCDRAW))
+       flushes |= TU_CMD_FLAG_WAIT_MEM_WRITES |
+                  TU_CMD_FLAG_WAIT_FOR_IDLE |
+@@ -628,7 +640,8 @@ template <chip CHIP>
+ void
+ tu_emit_cache_flush_renderpass(struct tu_cmd_buffer *cmd_buffer)
+ {
+-   if (!cmd_buffer->state.renderpass_cache.flush_bits &&
++   /* On A7XX and later no early return: tu6_emit_flushes adds the CP waits. */
++   if (CHIP < A7XX && !cmd_buffer->state.renderpass_cache.flush_bits &&
+        likely(!tu_env.debug))
+       return;
+ 

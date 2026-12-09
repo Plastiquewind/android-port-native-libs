@@ -10,3 +10,5 @@
 /reference/** -text
 # Its SHA-256 pins the DXVK build (build_dxvk.py wsi_sha256): byte for byte.
 /dxvk/wsi_android.cpp -text
+# Mesa patches are pinned by SHA-256 (dependencies-turnip.json) and applied with git apply: byte for byte.
+/patches/** -text
