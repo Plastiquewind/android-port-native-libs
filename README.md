@@ -48,12 +48,15 @@ reads them correctly. No slowdown was noticed on that GPU.
 
 ## Using it in a game repository
 
-Add it as a git subtree at `ext/android-port-native-libs`:
+Add it as a git submodule at `ext/android-port-native-libs`:
 
 ```powershell
-git subtree add --prefix ext/android-port-native-libs https://github.com/Plastiquewind/android-port-native-libs.git main --squash
-git subtree pull --prefix ext/android-port-native-libs https://github.com/Plastiquewind/android-port-native-libs.git main --squash
+git submodule add https://github.com/Plastiquewind/android-port-native-libs.git ext/android-port-native-libs
+git submodule update --remote ext/android-port-native-libs   # later: move the pin to the latest main, then commit it
 ```
+
+Fixes made from a game are committed inside `ext/android-port-native-libs` (switch it to `main` first; a submodule starts on a
+detached HEAD) and pushed here before the game commits the new pin.
 
 The game's build runs the tools above, links `build/dxvk/libport_dxvk.a` and `build/vkd3d/libvkd3d_shader.a` into
 its native library, compiles the host's `d3d9_dxvk.c` with `dxvk/` and `build/dxvk/` on the include path, builds
