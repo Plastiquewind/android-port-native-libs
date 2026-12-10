@@ -146,6 +146,25 @@ def main():
         # its first block. Each line goes to the file at once.
         replace(WORK / "src/util/log/log.cpp", "        if (m_fileStream)\n          m_fileStream << adjusted;\n",
                 "        if (m_fileStream) {\n          m_fileStream << adjusted;\n          m_fileStream.flush();\n        }\n")
+        # GetData with D3DGETDATA_FLUSH leaves the flush to the flush tracker, which holds back while two or more
+        # submissions look pending. A game that spins on one query then waits for work that is never submitted,
+        # with the GPU idle, until something else happens to flush. Windows flushes on every such call; here,
+        # after 32 polls of the same query in a row without a result, recorded work that was not submitted yet
+        # is submitted regardless (an explicit flush type, which still does nothing when there is no new work).
+        replace(WORK / "src/d3d9/d3d9_query.cpp",
+                "      this->NotifyStall();\n      m_parent->ConsiderFlush(GpuFlushType::ImplicitSynchronization);\n    }\n",
+                "      this->NotifyStall();\n"
+                "      static thread_local const D3D9Query* stalledQuery = nullptr;\n"
+                "      static thread_local uint32_t stalledPolls = 0;\n"
+                "      stalledPolls = stalledQuery == this ? stalledPolls + 1 : 1;\n"
+                "      stalledQuery = this;\n"
+                "      if (stalledPolls >= 32) {\n"
+                "        stalledPolls = 0;\n"
+                "        m_parent->ConsiderFlush(GpuFlushType::ExplicitFlush);\n"
+                "      } else {\n"
+                "        m_parent->ConsiderFlush(GpuFlushType::ImplicitSynchronization);\n"
+                "      }\n"
+                "    }\n")
         # Occlusion query pools: PowerVR's proprietary driver loses sample counts in a 16384-entry pool
         # and starts a new render (store and reload of every attachment) whenever a query uses another
         # pool than the query before it. 4096-entry pools there, and handles come from one pool until it

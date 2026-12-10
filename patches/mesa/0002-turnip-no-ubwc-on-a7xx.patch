@@ -1,0 +1,22 @@
+diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
+index 5babdee..aa1cd69 100644
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -699,6 +699,17 @@ tu_image_init(struct tu_device *device, struct tu_image *image,
+       ubwc_enabled = false;
+    }
+ 
++   /* A7XX and later: no UBWC for the driver's own images. With UBWC, frames
++    * handed to SurfaceFlinger come out with blocks of black whenever it
++    * composites them on the GPU (the gesture bar, the recents animation,
++    * disabled overlays), while the display reads them correctly. Without it
++    * that is much rarer. Buffers that gralloc allocated compressed still follow
++    * their modifier below.
++    */
++   if (device->physical_device->info->chip >= 7) {
++      ubwc_enabled = false;
++   }
++
+    /* Layout computation begins here */
+    enum a6xx_tile_mode tile_mode = TILE6_3;
+ #if DETECT_OS_LINUX || DETECT_OS_BSD
