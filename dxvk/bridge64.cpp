@@ -366,6 +366,9 @@ uint32_t buffer_lock(Context &c,bool unlock) {
     catch(...){HRESULT rollback=vertex?static_cast<IDirect3DVertexBuffer9*>(c.self)->Unlock():static_cast<IDirect3DIndexBuffer9*>(c.self)->Unlock();if(FAILED(rollback))void_dxvk64_host_log("native buffer Unlock rollback failed");throw;}
   }return hr;
 }
+/* A texture lock in the managed or system-memory pool drops D3DLOCK_READONLY, as a buffer lock does: Windows hands
+ * such a texture's own memory to the lock, so a game that fills one under a read-only lock (copying a stored image
+ * into a fresh texture, say) still gets its pixels; here they must be copied back and DXVK must upload them. */
 uint32_t texture_lock(Context &c,bool unlock) {
   bool texture=c.kind==Kind::IDirect3DTexture9,cube=c.kind==Kind::IDirect3DCubeTexture9;
   uint32_t face=cube?uint32_t(c.a[0]):0,level=uint32_t(texture?c.a[0]:cube?c.a[1]:0),sub=(face<<16)|level;auto key=std::make_pair(c.self,sub);
@@ -373,6 +376,7 @@ uint32_t texture_lock(Context &c,bool unlock) {
   if(mappings.count(key))return D3DERR_INVALIDCALL;uint32_t shift=texture?1:cube?2:0;auto *out=memory<GuestLockedRect>(c.a[shift],1,true);if(!out)return D3DERR_INVALIDCALL;
   auto *rect=memory<const RECT>(c.a[shift+1]);uint32_t flags=uint32_t(c.a[shift+2]);D3DSURFACE_DESC desc{};
   HRESULT hr=texture?static_cast<IDirect3DTexture9*>(c.self)->GetLevelDesc(level,&desc):cube?static_cast<IDirect3DCubeTexture9*>(c.self)->GetLevelDesc(level,&desc):static_cast<IDirect3DSurface9*>(c.self)->GetDesc(&desc);if(FAILED(hr))return hr;
+  if(desc.Pool==D3DPOOL_MANAGED||desc.Pool==D3DPOOL_SYSTEMMEM)flags&=~uint32_t(D3DLOCK_READONLY);
   uint32_t w=desc.Width,h=desc.Height;if(rect){if(rect->left<0||rect->top<0||rect->right<=rect->left||rect->bottom<=rect->top||uint32_t(rect->right)>w||uint32_t(rect->bottom)>h)return D3DERR_INVALIDCALL;w=rect->right-rect->left;h=rect->bottom-rect->top;}
   D3DLOCKED_RECT lock{};hr=texture?static_cast<IDirect3DTexture9*>(c.self)->LockRect(level,&lock,rect,flags):cube?static_cast<IDirect3DCubeTexture9*>(c.self)->LockRect(D3DCUBEMAP_FACES(face),level,&lock,rect,flags):static_cast<IDirect3DSurface9*>(c.self)->LockRect(&lock,rect,flags);
   if(SUCCEEDED(hr)){
