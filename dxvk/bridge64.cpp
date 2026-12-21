@@ -310,7 +310,13 @@ uint32_t draw_up(Context &c,bool indexed) {
   size_t isize=c.a[5]==D3DFMT_INDEX16?2:c.a[5]==D3DFMT_INDEX32?4:0;if(!isize)return D3DERR_INVALIDCALL;
   return d->DrawIndexedPrimitiveUP(D3DPRIMITIVETYPE(c.a[0]),UINT(c.a[1]),UINT(c.a[2]),UINT(c.a[3]),memory<const uint8_t>(c.a[4],vertex_count(c.a[0],c.a[3])*isize),D3DFORMAT(c.a[5]),memory<const uint8_t>(c.a[6],(size_t(c.a[1])+size_t(c.a[2]))*size_t(c.a[7])),UINT(c.a[7]));
 }
-struct Mapping{uint64_t guest;uint8_t *native;uint32_t row_pitch,slice_pitch,row_bytes,rows,slices;bool readonly;};
+/* margin: bytes of the guest allocation before and after the locked region. A texture lock gets a row pitch and a
+ * texel (16 bytes, the widest) on each side, rounded up to 16 so the pointer keeps the heap's alignment. On Windows the game gets a pointer into the surface itself, and some
+ * games write a texel past the rect they locked: a glyph's border, in the column and the row after it, up to the
+ * corner one pitch and one texel past the last texel. Here such a write would land on the heap's own records; in the
+ * margin it is dropped, as a write outside the dirty rect of a managed texture is. */
+struct Mapping{uint64_t guest;uint8_t *native;uint32_t row_pitch,slice_pitch,row_bytes,rows,slices;bool readonly;uint32_t margin=0;};
+void free_mapping(const Mapping &m){void_dxvk64_guest_free(m.guest-m.margin);}
 std::map<std::pair<void*,uint32_t>,Mapping> mappings;
 /* Open lock count per buffer: a buffer may be locked again before it is unlocked (Direct3D allows nested buffer
  * locks; the second lock gets the same memory), and only the last unlock unlocks the native buffer. */
@@ -329,14 +335,17 @@ uint32_t row_bytes(D3DFORMAT f,uint32_t w){switch(f){
   default:throw std::runtime_error("native locked format has no checked guest row layout");
 }}
 /* A lock hands the guest a copy in guest memory (the native pointer must not enter it); Unlock copies it back. */
-Mapping map_memory(void *native,uint32_t pitch,uint32_t slice,uint32_t bytes,uint32_t rows,uint32_t slices,uint32_t flags) {
+Mapping map_memory(void *native,uint32_t pitch,uint32_t slice,uint32_t bytes,uint32_t rows,uint32_t slices,uint32_t flags,uint32_t margin=0) {
   if(!native||!bytes||!rows||!slices||pitch<bytes||slice<uint64_t(pitch)*(rows-1)+bytes)throw std::runtime_error("invalid native lock geometry");
-  uint32_t length=narrow_size(uint64_t(slice)*(slices-1)+uint64_t(pitch)*(rows-1)+bytes);uint64_t guest=void_dxvk64_guest_alloc(length);if(!guest)throw std::bad_alloc();
-  Mapping m{guest,static_cast<uint8_t*>(native),pitch,slice,bytes,rows,slices,(flags&D3DLOCK_READONLY)!=0};
+  uint32_t length=narrow_size(uint64_t(slice)*(slices-1)+uint64_t(pitch)*(rows-1)+bytes);
+  uint64_t base=void_dxvk64_guest_alloc(narrow_size(uint64_t(length)+2*uint64_t(margin)));if(!base)throw std::bad_alloc();
+  uint64_t guest=base+margin;
+  Mapping m{guest,static_cast<uint8_t*>(native),pitch,slice,bytes,rows,slices,(flags&D3DLOCK_READONLY)!=0,margin};
   try {
     auto *destination=memory<uint8_t>(guest,length,true);
     for(uint32_t z=0;z<slices;++z)for(uint32_t y=0;y<rows;++y)memcpy(destination+size_t(z)*slice+size_t(y)*pitch,m.native+size_t(z)*slice+size_t(y)*pitch,bytes);
-  }catch(...){void_dxvk64_guest_free(guest);throw;}
+    if(margin){memset(memory<uint8_t>(base,margin,true),0,margin);memset(memory<uint8_t>(guest+length,margin,true),0,margin);}
+  }catch(...){void_dxvk64_guest_free(base);throw;}
   return m;
 }
 Mapping map_discard(void *native,uint32_t length) {
@@ -346,7 +355,7 @@ Mapping map_discard(void *native,uint32_t length) {
 }
 void retain_mapping(const std::pair<void*,uint32_t> &key,const Mapping &m) {
   try {if(!mappings.emplace(key,m).second)throw std::runtime_error("duplicate native lock");}
-  catch(...){void_dxvk64_guest_free(m.guest);throw;}
+  catch(...){free_mapping(m);throw;}
 }
 void flush_mapping(const Mapping &m) {
   if(m.readonly)return;auto *source=memory<const uint8_t>(m.guest,size_t(m.slice_pitch)*(m.slices-1)+size_t(m.row_pitch)*(m.rows-1)+m.row_bytes);
@@ -358,7 +367,7 @@ void flush_mapping(const Mapping &m) {
  * the buffer as it was (zeros) and the meshes vanish. */
 uint32_t buffer_lock(Context &c,bool unlock) {
   auto key=std::make_pair(c.self,0u);bool vertex=c.kind==Kind::IDirect3DVertexBuffer9;
-  if(unlock){auto it=mappings.find(key);if(it==mappings.end())return D3DERR_INVALIDCALL;auto nest=buffer_nest.find(key);if(nest!=buffer_nest.end()&&nest->second>1){--nest->second;return S_OK;}flush_mapping(it->second);HRESULT hr=vertex?static_cast<IDirect3DVertexBuffer9*>(c.self)->Unlock():static_cast<IDirect3DIndexBuffer9*>(c.self)->Unlock();if(SUCCEEDED(hr)){void_dxvk64_guest_free(it->second.guest);mappings.erase(it);buffer_nest.erase(key);}return hr;}
+  if(unlock){auto it=mappings.find(key);if(it==mappings.end())return D3DERR_INVALIDCALL;auto nest=buffer_nest.find(key);if(nest!=buffer_nest.end()&&nest->second>1){--nest->second;return S_OK;}flush_mapping(it->second);HRESULT hr=vertex?static_cast<IDirect3DVertexBuffer9*>(c.self)->Unlock():static_cast<IDirect3DIndexBuffer9*>(c.self)->Unlock();if(SUCCEEDED(hr)){free_mapping(it->second);mappings.erase(it);buffer_nest.erase(key);}return hr;}
   if(mappings.count(key)){auto *nout=memory<uint64_t>(c.a[2],1,true);if(!nout)return D3DERR_INVALIDCALL;++buffer_nest[key];*nout=mappings.at(key).guest;return S_OK;}   /* nested lock: same memory, counted */
   auto *out=memory<uint64_t>(c.a[2],1,true);if(!out)return D3DERR_INVALIDCALL;*out=0;
   uint32_t total=0;if(vertex){D3DVERTEXBUFFER_DESC d;HRESULT hr=static_cast<IDirect3DVertexBuffer9*>(c.self)->GetDesc(&d);if(FAILED(hr))return hr;total=d.Size;}else{D3DINDEXBUFFER_DESC d;HRESULT hr=static_cast<IDirect3DIndexBuffer9*>(c.self)->GetDesc(&d);if(FAILED(hr))return hr;total=d.Size;}
@@ -376,7 +385,7 @@ uint32_t buffer_lock(Context &c,bool unlock) {
 uint32_t texture_lock(Context &c,bool unlock) {
   bool texture=c.kind==Kind::IDirect3DTexture9,cube=c.kind==Kind::IDirect3DCubeTexture9;
   uint32_t face=cube?uint32_t(c.a[0]):0,level=uint32_t(texture?c.a[0]:cube?c.a[1]:0),sub=(face<<16)|level;auto key=std::make_pair(c.self,sub);
-  if(unlock){auto it=mappings.find(key);if(it==mappings.end())return D3DERR_INVALIDCALL;flush_mapping(it->second);HRESULT hr=texture?static_cast<IDirect3DTexture9*>(c.self)->UnlockRect(level):cube?static_cast<IDirect3DCubeTexture9*>(c.self)->UnlockRect(D3DCUBEMAP_FACES(face),level):static_cast<IDirect3DSurface9*>(c.self)->UnlockRect();if(SUCCEEDED(hr)){void_dxvk64_guest_free(it->second.guest);mappings.erase(it);}return hr;}
+  if(unlock){auto it=mappings.find(key);if(it==mappings.end())return D3DERR_INVALIDCALL;flush_mapping(it->second);HRESULT hr=texture?static_cast<IDirect3DTexture9*>(c.self)->UnlockRect(level):cube?static_cast<IDirect3DCubeTexture9*>(c.self)->UnlockRect(D3DCUBEMAP_FACES(face),level):static_cast<IDirect3DSurface9*>(c.self)->UnlockRect();if(SUCCEEDED(hr)){free_mapping(it->second);mappings.erase(it);}return hr;}
   if(mappings.count(key))return D3DERR_INVALIDCALL;uint32_t shift=texture?1:cube?2:0;auto *out=memory<GuestLockedRect>(c.a[shift],1,true);if(!out)return D3DERR_INVALIDCALL;
   auto *rect=memory<const RECT>(c.a[shift+1]);uint32_t flags=uint32_t(c.a[shift+2]);D3DSURFACE_DESC desc{};
   HRESULT hr=texture?static_cast<IDirect3DTexture9*>(c.self)->GetLevelDesc(level,&desc):cube?static_cast<IDirect3DCubeTexture9*>(c.self)->GetLevelDesc(level,&desc):static_cast<IDirect3DSurface9*>(c.self)->GetDesc(&desc);if(FAILED(hr))return hr;
@@ -384,13 +393,13 @@ uint32_t texture_lock(Context &c,bool unlock) {
   uint32_t w=desc.Width,h=desc.Height;if(rect){if(rect->left<0||rect->top<0||rect->right<=rect->left||rect->bottom<=rect->top||uint32_t(rect->right)>w||uint32_t(rect->bottom)>h)return D3DERR_INVALIDCALL;w=rect->right-rect->left;h=rect->bottom-rect->top;}
   D3DLOCKED_RECT lock{};hr=texture?static_cast<IDirect3DTexture9*>(c.self)->LockRect(level,&lock,rect,flags):cube?static_cast<IDirect3DCubeTexture9*>(c.self)->LockRect(D3DCUBEMAP_FACES(face),level,&lock,rect,flags):static_cast<IDirect3DSurface9*>(c.self)->LockRect(&lock,rect,flags);
   if(SUCCEEDED(hr)){
-    try{uint32_t rows=rows_for(desc.Format,h),bytes=row_bytes(desc.Format,w);auto m=map_memory(lock.pBits,uint32_t(lock.Pitch),narrow_size(uint64_t(lock.Pitch)*rows),bytes,rows,1,flags);retain_mapping(key,m);out->pitch=lock.Pitch;out->bits=m.guest;}
+    try{uint32_t rows=rows_for(desc.Format,h),bytes=row_bytes(desc.Format,w);auto m=map_memory(lock.pBits,uint32_t(lock.Pitch),narrow_size(uint64_t(lock.Pitch)*rows),bytes,rows,1,flags,narrow_size((uint64_t(lock.Pitch)+16+15)&~uint64_t(15)));retain_mapping(key,m);out->pitch=lock.Pitch;out->bits=m.guest;}
     catch(...){HRESULT rollback=texture?static_cast<IDirect3DTexture9*>(c.self)->UnlockRect(level):cube?static_cast<IDirect3DCubeTexture9*>(c.self)->UnlockRect(D3DCUBEMAP_FACES(face),level):static_cast<IDirect3DSurface9*>(c.self)->UnlockRect();if(FAILED(rollback))void_dxvk64_host_log("native texture Unlock rollback failed");throw;}
   }return hr;
 }
 uint32_t volume_lock(Context &c,bool unlock) {
   bool texture=c.kind==Kind::IDirect3DVolumeTexture9;uint32_t level=texture?uint32_t(c.a[0]):0;auto key=std::make_pair(c.self,level);
-  if(unlock){auto it=mappings.find(key);if(it==mappings.end())return D3DERR_INVALIDCALL;flush_mapping(it->second);HRESULT hr=texture?static_cast<IDirect3DVolumeTexture9*>(c.self)->UnlockBox(level):static_cast<IDirect3DVolume9*>(c.self)->UnlockBox();if(SUCCEEDED(hr)){void_dxvk64_guest_free(it->second.guest);mappings.erase(it);}return hr;}
+  if(unlock){auto it=mappings.find(key);if(it==mappings.end())return D3DERR_INVALIDCALL;flush_mapping(it->second);HRESULT hr=texture?static_cast<IDirect3DVolumeTexture9*>(c.self)->UnlockBox(level):static_cast<IDirect3DVolume9*>(c.self)->UnlockBox();if(SUCCEEDED(hr)){free_mapping(it->second);mappings.erase(it);}return hr;}
   if(mappings.count(key))return D3DERR_INVALIDCALL;unsigned shift=texture?1:0;auto *out=memory<GuestLockedBox>(c.a[shift],1,true);if(!out)return D3DERR_INVALIDCALL;auto *box=memory<const D3DBOX>(c.a[shift+1]);uint32_t flags=uint32_t(c.a[shift+2]);D3DVOLUME_DESC desc{};
   HRESULT hr=texture?static_cast<IDirect3DVolumeTexture9*>(c.self)->GetLevelDesc(level,&desc):static_cast<IDirect3DVolume9*>(c.self)->GetDesc(&desc);if(FAILED(hr))return hr;
   uint32_t w=desc.Width,h=desc.Height,z=desc.Depth;if(box){if(box->Right<=box->Left||box->Bottom<=box->Top||box->Back<=box->Front||box->Right>w||box->Bottom>h||box->Back>z)return D3DERR_INVALIDCALL;w=box->Right-box->Left;h=box->Bottom-box->Top;z=box->Back-box->Front;}
