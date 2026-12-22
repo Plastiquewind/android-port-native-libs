@@ -44,7 +44,11 @@ shows as flickering, stretched geometry. Adreno 6xx GPUs do not show the bug and
 waits slowed a CPU-bound game there. `0002-turnip-no-ubwc-on-a7xx.patch` turns off UBWC compression for Turnip's
 own images on Adreno 7xx and later: with it, an Adreno 740 hands the system frames that come out as blocks of black
 whenever SurfaceFlinger composites them on the GPU (the gesture bar, the recents animation), although the display
-reads them correctly. No slowdown was noticed on that GPU.
+reads them correctly. No slowdown was noticed on that GPU. `0003-turnip-continue-after-gpu-hang.patch` keeps an
+application running after a GPU hang: when the kernel gives up on the hung GPU context, Turnip opens a new one and
+repeats the submission instead of reporting a lost device, after which a game under DXVK waits for ever. The work in
+flight is lost and the results of its queries never arrive; more than five hangs within a minute are still a lost
+device.
 
 ## Using it in a game repository
 
