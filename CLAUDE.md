@@ -13,7 +13,7 @@ python tools/build_dxvk.py             # build/dxvk (libdxvk_d3d9.so, libport_dx
 python tools/build_turnip.py           # build/turnip-runtime (libport_turnip.so)
 python tools/build_vkd3d.py            # build/vkd3d
 python -m unittest tests.test_dxvk_query_pools tests.test_dxvk_query_wait tests.test_dxvk_pipeline_cache_prune
-python -m unittest tests.test_dxvk_elements tests.test_dxvk_scaled_spirv
+python -m unittest tests.test_dxvk_elements tests.test_dxvk_scaled_spirv tests.test_dxvk_frame_rate
 ```
 
 The first fetch downloads a few hundred MB and the Mesa build takes about 15 minutes: run them in the background.
