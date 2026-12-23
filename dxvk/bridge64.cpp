@@ -472,6 +472,13 @@ extern "C" uint32_t void_dxvk64_native_release(void *p){
     parameters.erase(p);
   }return refs;
 }
+static std::atomic<void(*)(double)> frame_rate_setter;
+/* Any thread, while the game runs: the frame limit from the next frame on. 0 before DXVK is loaded: it then takes
+ * VOID_FPS_LIMIT. */
+extern "C" int void_dxvk64_native_set_frame_rate(double rate) {
+  auto set=frame_rate_setter.load(std::memory_order_acquire);if(!set||!(rate>0))return 0;
+  set(rate);return 1;
+}
 extern "C" uint64_t void_dxvk64_native_create9(uint32_t sdk) {
   try {
     WorkerAffinityScope workers;
@@ -497,6 +504,7 @@ extern "C" uint64_t void_dxvk64_native_create9(uint32_t sdk) {
     auto callbacks=reinterpret_cast<Callbacks>(dlsym(library,"void_dxvk_set_callbacks_v2"));
     if(!callbacks){void_dxvk64_host_log(dlerror());return 0;}
     callbacks([](uint32_t*w,uint32_t*h,uint32_t*r){*w=display_width.load();*h=display_height.load();*r=60u;return 1;},presented,[]{(void)void_native_worker_affinity_apply();});
+    frame_rate_setter.store(reinterpret_cast<void(*)(double)>(dlsym(library,"void_dxvk_set_frame_rate")),std::memory_order_release);
     using Create=IDirect3D9*(*)(UINT);auto create=reinterpret_cast<Create>(dlsym(library,"Direct3DCreate9"));if(!create){void_dxvk64_host_log(dlerror());return 0;}
     return wrap(create(sdk));
   }catch(const std::exception &e){void_dxvk64_host_log(e.what());return 0;}
