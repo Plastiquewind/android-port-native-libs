@@ -77,7 +77,19 @@ def main():
         write(WORK / "src/wsi/wsi_android.cpp", (ROOT / "dxvk/wsi_android.cpp").read_bytes())
         replace(WORK / "src/wsi/wsi_platform.h", "  void init();", "#if defined(DXVK_WSI_ANDROID)\n  extern WsiBootstrap AndroidWSI;\n#endif\n\n  void init();")
         replace(WORK / "src/wsi/wsi_platform.cpp", "  static const WsiBootstrap *wsiBootstrap[] = {", "  static const WsiBootstrap *wsiBootstrap[] = {\n#if defined(DXVK_WSI_ANDROID)\n    &AndroidWSI,\n#endif")
-        replace(WORK / "src/d3d9/d3d9.sym", "    Direct3DCreate9;", "    Direct3DCreate9;\n    void_dxvk_set_callbacks_v2;\n    void_dxvk_set_vulkan_loader;")
+        replace(WORK / "src/d3d9/d3d9.sym", "    Direct3DCreate9;", "    Direct3DCreate9;\n    void_dxvk_set_callbacks_v2;\n    void_dxvk_set_vulkan_loader;\n    void_dxvk_set_frame_rate;")
+        # DXVK reads DXVK_FRAME_RATE once per presenter. A value set later through the export replaces it, in every
+        # presenter from its next frame on; without one the limiter is upstream's.
+        replace(WORK / "src/util/util_fps_limiter.cpp", "namespace dxvk {\n  \n  FpsLimiter::FpsLimiter() {",
+                "static std::atomic<double> voidFrameRate { 0.0 };\n"
+                "extern \"C\" __attribute__((visibility(\"default\"))) void void_dxvk_set_frame_rate(double frameRate) {\n"
+                "  voidFrameRate.store(frameRate, std::memory_order_relaxed);\n}\n\n"
+                "namespace dxvk {\n  \n  FpsLimiter::FpsLimiter() {")
+        replace(WORK / "src/util/util_fps_limiter.cpp", "#include <thread>\n", "#include <atomic>\n#include <thread>\n")
+        replace(WORK / "src/util/util_fps_limiter.cpp", "    auto interval = m_targetInterval;\n",
+                "    if (double live = voidFrameRate.load(std::memory_order_relaxed); live > 0.0)\n"
+                "      m_targetInterval = TimerDuration(int64_t(double(TimerDuration::period::den) / live));\n\n"
+                "    auto interval = m_targetInterval;\n")
         replace(WORK / "src/vulkan/vulkan_loader.cpp", "namespace dxvk::vk {",
                 "#if defined(DXVK_WSI_ANDROID)\nextern \"C\" PFN_vkGetInstanceProcAddr void_dxvk_native_vulkan_loader();\n#endif\n\nnamespace dxvk::vk {")
         replace(WORK / "src/vulkan/vulkan_loader.cpp", "  LibraryLoader::LibraryLoader() {\n",
