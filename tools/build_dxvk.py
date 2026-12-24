@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 
+import panvk_overlay
 import toolchain as local_paths
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -328,6 +329,7 @@ def main():
         replace(WORK / "src/dxvk/dxvk_presenter.cpp", "  Presenter::~Presenter() {\n", "  Presenter::~Presenter() {\n#if defined(__ANDROID__)\n    void_dxvk_native_present_notify(this, 0, VK_NOT_READY);\n#endif\n")
         replace(WORK / "src/dxvk/dxvk_presenter.cpp", "    // Try to acquire next image already", "#if defined(__ANDROID__)\n    if (frameId) void_dxvk_native_present_notify(this, frameId, status);\n#endif\n\n    // Try to acquire next image already")
         replace(WORK / "src/d3d9/d3d9_swapchain.cpp", "    if (status != VK_SUCCESS)\n      RecreateSwapChain();\n  }\n\n  void D3D9SwapChainEx::RecreateSwapChain()", "#if defined(DXVK_WSI_ANDROID)\n    if (status != VK_SUCCESS && status != VK_SUBOPTIMAL_KHR)\n#else\n    if (status != VK_SUCCESS)\n#endif\n      RecreateSwapChain();\n  }\n\n  void D3D9SwapChainEx::RecreateSwapChain()")
+        panvk_overlay.apply(WORK, ROOT, replace, write)   # Mali with PanVK only: dxvk/panvk_tuning.h
         # Compare only final composed bytes; restoring a pristine shared header
         # before patching would unnecessarily invalidate every native DXVK TU.
         for path, data in pristine.items():

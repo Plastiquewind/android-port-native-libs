@@ -6,7 +6,7 @@ tools, and each build tool writes its libraries and a receipt (hashes of its inp
 
 | Library | Built by | What it gives a port |
 | --- | --- | --- |
-| DXVK Native D3D9 (`libdxvk_d3d9.so`) and the port's bridge (`libport_dxvk.a`) | `tools/build_dxvk.py` | Direct3D 9 on Vulkan, with an Android WSI (`dxvk/wsi_android.cpp`) and the overlays in `dxvk/`: query pools, a persistent pipeline cache, scaled vertex formats in the shader, the query-wait policy. `dxvk/bridge.cpp` adapts DXVK's COM objects to x86 guest calls. |
+| DXVK Native D3D9 (`libdxvk_d3d9.so`) and the port's bridge (`libport_dxvk.a`) | `tools/build_dxvk.py` | Direct3D 9 on Vulkan, with an Android WSI (`dxvk/wsi_android.cpp`) and the overlays in `dxvk/`: query pools, a persistent pipeline cache, scaled vertex formats in the shader, the query-wait policy, and different handling of render passes, textures and memory on PanVK (Arm Mali GPUs; `dxvk/panvk_tuning.h` lists the switches). `dxvk/bridge.cpp` adapts DXVK's COM objects to x86 guest calls. |
 | Mesa Turnip (`libport_turnip.so`) with libadrenotools and its hooks | `tools/build_turnip.py` | A current Vulkan driver for Adreno GPUs, loaded in place of the system driver (`dxvk/turnip.inc`) |
 | vkd3d-shader (`libvkd3d_shader.a`) | `tools/build_vkd3d.py` | HLSL compiled on the device (D3DXCompileShader), from the vendored source in `reference/vkd3d` |
 | OpenAL Soft with Oboe (`libopenal.so`), EAX enabled | `tools/build_native_audio.py` | Audio through AAudio, behind the host's DirectSound |
@@ -68,6 +68,7 @@ Paths in the receipts are relative to this repository's root.
 ```powershell
 python -m unittest tests.test_dxvk_query_pools tests.test_dxvk_query_wait tests.test_dxvk_pipeline_cache_prune
 python -m unittest tests.test_dxvk_elements tests.test_dxvk_scaled_spirv tests.test_dxvk_frame_rate
+python -m unittest tests.test_dxvk_panvk
 ```
 
 They compile the production overlays on Windows (Visual Studio's clang) and cross-compile them for Android. The

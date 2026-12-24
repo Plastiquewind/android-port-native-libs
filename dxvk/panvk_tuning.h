@@ -1,0 +1,83 @@
+#pragma once
+/* What DXVK does differently on PanVK, Mesa's Vulkan driver for Arm Mali GPUs. Every other driver gets upstream's
+ * behaviour: the switches below are all false there, and none of the code behind them runs.
+ *
+ * VOID_PANVK_TUNING takes switches away for a comparison: "0" turns all of them off, a list such as "-join,-etc2"
+ * the named ones. shadowBoxes is different: it relies on how a game draws its shadow volumes, so it is off until a
+ * port asks for it with VOID_SHADOW_VOLUME_BOXES=1. */
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+namespace dxvk {
+
+  struct DxvkPanvkTuning {
+    bool active      = false;  // the driver is PanVK
+    bool marking     = false;  // stencil marking shares a render pass with the drawing after it
+    bool join        = false;  // a pass on the same colour and depth pair goes on instead of being split
+    bool shadowBoxes = false;  // shadow volumes limit their render pass to the tiles they can touch
+    bool etc2        = false;  // DXT1 and DXT4/5 textures are stored as ETC2
+    bool chunks      = false;  // memory comes in blocks of at most 32 MiB
+    bool awake       = false;  // the CPU core that takes the GPU's interrupts does not sleep while frames are shown
+    bool wait        = false;  // a short sleep between polls of an unfinished query instead of none
+    bool newer       = false;  // driver switches for command-stream GPUs that its author leaves off
+
+    static bool named(const char* list, const char* name) {
+      const std::string all = std::string(",") + (list ? list : "") + ",";
+      return all.find(std::string(",-") + name + ",") != std::string::npos;
+    }
+
+    static bool disabled(const char* list) { return list && !std::strcmp(list, "0"); }
+
+    static DxvkPanvkTuning parse(bool panvk, const char* list, const char* boxes) {
+      DxvkPanvkTuning t;
+      t.active = panvk && !disabled(list);
+      if (!t.active)
+        return t;
+      t.marking     = !named(list, "marking");
+      t.join        = !named(list, "join") && t.marking;   // joined passes build on the marking ones
+      t.shadowBoxes = boxes && !std::strcmp(boxes, "1") && !named(list, "boxes");
+      t.etc2        = !named(list, "etc2");
+      t.chunks      = !named(list, "chunks");
+      t.awake       = !named(list, "awake");
+      t.wait        = !named(list, "wait");
+      t.newer       = !named(list, "newer");
+      return t;
+    }
+
+    static DxvkPanvkTuning get(bool panvk) {
+      return parse(panvk, std::getenv("VOID_PANVK_TUNING"), std::getenv("VOID_SHADOW_VOLUME_BOXES"));
+    }
+
+#if defined(__ANDROID__)
+    /* Before vkCreateDevice. A value that is already set wins, for example one from the port's env.txt.
+     * The PANVK_* names are those of the faux123 builds; only their code for G610, G615, G710 and later reads them,
+     * and other builds ignore them. PANVK_NOFLUSH and PANVK_SKIP_CMDBUF_CLEAN stay unset: they leave out cache
+     * cleaning.
+     * VOID_DXVK_QUERY_WAIT_US (query_wait.inc) is read at the first unfinished query. The host always sets it, to 0
+     * unless the port or the player chose a value, so 0 counts as not set here; "-wait" keeps it. With 0 the game's
+     * render thread polls tens of thousands of times per frame while a Mali GPU works. */
+    void setEnvironment() const {
+      if (!active) return;
+      const char* chosen = std::getenv("VOID_DXVK_QUERY_WAIT_US");
+      if (wait && (!chosen || !std::strcmp(chosen, "0")))
+        ::setenv("VOID_DXVK_QUERY_WAIT_US", "50", 1);
+      if (!newer) return;
+      ::setenv("PANVK_KBASE_KEEPALIVE_MS", "4", 0);
+      ::setenv("PANVK_FINISH_IDLE", "1", 0);
+      ::setenv("PANVK_WAIT_NARROW", "1", 0);
+      ::setenv("PANVK_STAGE_WAITS", "1", 0);
+      ::setenv("PANVK_PUSH_SKIP", "7", 0);
+    }
+#endif
+
+    std::string describe() const {
+      std::string s;
+      auto add = [&] (bool on, const char* name) { if (on) { if (!s.empty()) s += ", "; s += name; } };
+      add(marking, "marking"); add(join, "join"); add(shadowBoxes, "boxes"); add(etc2, "etc2");
+      add(chunks, "chunks"); add(awake, "awake"); add(wait, "wait"); add(newer, "newer");
+      return s.empty() ? "nothing" : s;
+    }
+  };
+
+}
