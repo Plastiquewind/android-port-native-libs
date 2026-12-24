@@ -21,6 +21,12 @@ namespace dxvk {
     bool awake       = false;  // the CPU core that takes the GPU's interrupts does not sleep while frames are shown
     bool wait        = false;  // a short sleep between polls of an unfinished query instead of none
     bool ram         = false;  // textures the CPU reads again are kept in ordinary memory until their upload
+    bool blank       = false;  // draws that can change nothing are left out
+    bool copies      = false;  // copies of a render target that nothing reads are left out
+    bool swaps       = false;  // a whole copy of a render target exchanges the two images' memory instead
+    bool clears      = false;  // a clear of part of the depth target happens inside the pass that follows
+    bool submits     = false;  // DXVK's own choice when to submit work waits for the end of a pass
+    bool areas       = false;  // a render pass covers no more than the viewport of its draws
     bool newer       = false;  // driver switches for command-stream GPUs that its author leaves off
 
     static bool named(const char* list, const char* name) {
@@ -43,6 +49,12 @@ namespace dxvk {
       t.awake       = !named(list, "awake");
       t.wait        = !named(list, "wait");
       t.ram         = !named(list, "ram");
+      t.blank       = !named(list, "blank");
+      t.copies      = !named(list, "copies");
+      t.swaps       = !named(list, "swaps") && t.copies;   // only held copies are exchanged
+      t.clears      = !named(list, "clears");
+      t.submits     = !named(list, "submits") && t.join;   // which knows when a pass goes on
+      t.areas       = !named(list, "areas");
       t.newer       = !named(list, "newer");
       return t;
     }
@@ -77,7 +89,9 @@ namespace dxvk {
       std::string s;
       auto add = [&] (bool on, const char* name) { if (on) { if (!s.empty()) s += ", "; s += name; } };
       add(marking, "marking"); add(join, "join"); add(shadowBoxes, "boxes"); add(etc2, "etc2");
-      add(chunks, "chunks"); add(awake, "awake"); add(wait, "wait"); add(ram, "ram"); add(newer, "newer");
+      add(chunks, "chunks"); add(awake, "awake"); add(wait, "wait"); add(ram, "ram"); add(blank, "blank"); add(copies, "copies");
+      add(swaps, "swaps"); add(clears, "clears");
+      add(submits, "submits"); add(areas, "areas"); add(newer, "newer");
       return s.empty() ? "nothing" : s;
     }
   };

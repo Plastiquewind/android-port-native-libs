@@ -15,6 +15,7 @@ namespace dxvk {
     bool contains(const PassRect& r) const {
       return full() || (!r.full() && r.x0 >= x0 && r.y0 >= y0 && r.x1 <= x1 && r.y1 <= y1);
     }
+    bool operator == (const PassRect& r) const { return x0 == r.x0 && y0 == r.y0 && x1 == r.x1 && y1 == r.y1; }
     void add(const PassRect& r) {
       if (full()) { *this = r; return; }
       x0 = std::min(x0, r.x0); y0 = std::min(y0, r.y0); x1 = std::max(x1, r.x1); y1 = std::max(y1, r.y1);

@@ -11,6 +11,10 @@ FILES = {   # overlay file: its place in the DXVK source
     "etc2_convert.h": "src/util/etc2_convert.h",
     "etc2_pool.h": "src/util/etc2_pool.h",
     "panvk_device.inc": "src/d3d9/d3d9_panvk.inc",
+    "copy_gate.h": "src/util/copy_gate.h",
+    "panvk_copies.inc": "src/d3d9/d3d9_panvk_copies.inc",
+    "panvk_swap.inc": "src/dxvk/dxvk_panvk_swap.inc",
+    "panvk_preload.frag": "src/dxvk/shaders/dxvk_panvk_preload.frag",
 }
 
 
@@ -55,8 +59,18 @@ def whole_passes(replace, dxvk, d3d9):
     uint32_t PassKeepsColor() const;
     bool PassKeepsDepth() const;
     void PassDecide();
+    struct { Rc<DxvkImageView> view; VkOffset3D offset; VkExtent3D extent; VkImageAspectFlags aspect; VkClearValue value; } m_clearHeld;
+    bool ClearHold(DWORD flags, bool rects, VkOffset3D offset, VkExtent3D extent, float z, DWORD stencil);
+    void ClearRelease();
+    std::vector<const D3D9Query*> m_queriesOpen;   // begun and not ended; only compared
+    bool BlankDraw() const;
+    GpuFlushType m_submitHint  = GpuFlushType::ImplicitWeakHint;
+    uint64_t     m_submitSince = 0;
+    bool SubmitLater(GpuFlushType type);
+    void SubmitNow();
     void ShadowVolume(const void* corners, uint32_t count, uint32_t stride, D3DPRIMITIVETYPE type, uint32_t primitives);
     void ShadowPassDraw();
+    PassRect PassViewport() const;
     bool ShadowPassClear(DWORD flags, bool rects, VkOffset3D offset, VkExtent3D extent, DWORD stencil);
 """)
     # In the class body rather than the constructor's list: the tuning is read once m_dxvkDevice is set.
@@ -76,6 +90,7 @@ def whole_passes(replace, dxvk, d3d9):
     PassRect                        m_stencilMarked, m_volume, m_area;
     bool                            m_volumeKnown = false;
     bool                            m_areaKnown   = false;
+    const void*                     m_areaImage   = nullptr;
     KeepAwake                       m_keepAwake;
 """)
     replace(header, "#include \"../dxvk/dxvk_device.h\"\n",
@@ -159,10 +174,11 @@ def whole_passes(replace, dxvk, d3d9):
     before = "    renderingInfo.renderArea.extent = VkExtent2D { fbSize.width, fbSize.height };\n"
     replace(source, before, before + """
     m_passArea = PassRect();
-    if (!m_passWant.full() && !lateClearCount && framebufferInfo.getDepthTarget().view != nullptr
-     && framebufferInfo.getDepthTarget().view->image() == m_passWantImage) {
+    if (!m_passWant.full() && !lateClearCount && (m_passWantImage == nullptr
+     || (framebufferInfo.getDepthTarget().view != nullptr && framebufferInfo.getDepthTarget().view->image() == m_passWantImage))) {
       // What lies outside the area must survive, so only attachments that are loaded and stored qualify.
-      bool keep = depthInfo.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && stencilInfo.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
+      bool keep = framebufferInfo.getDepthTarget().view == nullptr
+        || (depthInfo.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && stencilInfo.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD);
       for (uint32_t i = 0; i < colorInfoCount; i++)
         keep &= colorInfos[i].imageView == VK_NULL_HANDLE || colorInfos[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
       PassRect r = m_passWant;
@@ -247,6 +263,260 @@ def ordinary_memory(replace, d3d9):
             "      return D3D9_COMMON_TEXTURE_MAP_MODE_UNMAPPABLE;\n\n" + before)
 
 
+def unread_copies(replace, d3d9):
+    """Copies between render targets that nothing reads are left out (dxvk/panvk_copies.inc)."""
+    header, device = d3d9 / "d3d9_device.h", d3d9 / "d3d9_device.cpp"
+    replace(header, "#include \"../util/keep_awake.h\"\n", "#include \"../util/copy_gate.h\"\n#include \"../util/keep_awake.h\"\n")
+    replace(header, "    void PanvkFrame();\n", """    void PanvkFrame();
+
+    // PanVK, see d3d9_panvk_copies.inc
+    struct HeldCopy {
+      Rc<DxvkImage> dst, src;
+      Rc<DxvkImageView> view[2];   // of the source, linear and sRGB, when the copy replaces all of the target
+      VkImageSubresourceLayers layers = { };
+      VkOffset3D offset = { };
+      VkExtent3D extent = { };
+      uint64_t step = 0;
+      std::shared_ptr<CopyGate> gate;
+    };
+    struct CopyGuess { bool unused = false; uint32_t late = 0; };
+    struct { uint32_t asked = 0, repeated = 0, replaced = 0, recorded = 0, dropped = 0; } m_copyCount;
+    std::vector<HeldCopy> m_copiesHeld;   // not recorded yet
+    std::vector<HeldCopy> m_copiesOpen;   // recorded, and nothing has read the target since
+    std::unordered_map<uint64_t, CopyGuess> m_copyGuess;
+    std::unordered_map<uint64_t, uint32_t>  m_copySeen;
+    static bool CopyFits(D3D9CommonTexture* tex);
+    void CopyRebind(const DxvkImage* dst);
+    void CopyNeeded(const DxvkImage* dst);
+    void CopyRecord(size_t i, bool read);
+    void CopyTouch(D3D9CommonTexture* tex, bool write);
+    void CopyAll();
+    void CopyClear();
+    void CopyDraw();
+    void CopyFrame();
+    bool CopyHold(D3D9CommonTexture* dst, D3D9CommonTexture* src, const VkImageBlit& blit);
+    Rc<DxvkImageView> CopyView(D3D9CommonTexture* tex, bool srgb);
+""")
+    replace(device, "#include \"d3d9_panvk.inc\"\n", "#include \"d3d9_panvk.inc\"\n#include \"d3d9_panvk_copies.inc\"\n")
+    replace(device, "    ShadowPassDraw();\n\n", "    CopyDraw();\n    ShadowPassDraw();\n\n")
+    replace(device, "      cImageView = commonTex->GetSampleView(srgb)\n    ](DxvkContext* ctx) mutable {",
+            "      cImageView = CopyView(commonTex, srgb)\n    ](DxvkContext* ctx) mutable {")
+    replace(device, "    if (ShadowPassClear(Flags,", "    if (Flags & D3DCLEAR_TARGET)\n      CopyClear();\n    if (ShadowPassClear(Flags,")
+    before = "    if (fastPath) {\n      if (needsResolve) {\n        EmitResolveCS(dstImage, false);\n      } else {\n"
+    replace(device, before, """    if (fastPath && !needsResolve && CopyHold(dstTextureInfo, srcTextureInfo, blitInfo)) {
+      dstTextureInfo->SetNeedsReadback(dst->GetSubresource(), true);
+      return D3D_OK;
+    }
+    CopyTouch(srcTextureInfo, false);
+    CopyTouch(dstTextureInfo, true);
+
+""" + before)
+    # Everything else that reads or writes a render target outside of a draw.
+    def function(start, line, add):
+        replace(device, start + line, start + line + add)
+    lock = "    D3D9DeviceLock lock = LockDevice();\n"
+    function("    if (unlikely(srcTextureInfo->Desc()->Pool != D3DPOOL_SYSTEMMEM || dstTextureInfo->Desc()->Pool != D3DPOOL_DEFAULT))\n",
+             "      return D3DERR_INVALIDCALL;\n", "\n    CopyTouch(dstTextureInfo, true);\n")
+    function("    if (unlikely(srcTexInfo->Desc()->Pool != D3DPOOL_SYSTEMMEM || dstTexInfo->Desc()->Pool != D3DPOOL_DEFAULT))\n",
+             "      return D3DERR_INVALIDCALL;\n", "\n    CopyTouch(dstTexInfo, true);\n")
+    function("    if (dstTexInfo->Desc()->Pool == D3DPOOL_DEFAULT)\n",
+             "      return this->StretchRect(pRenderTarget, nullptr, pDestSurface, nullptr, D3DTEXF_NONE);\n",
+             "\n    CopyTouch(srcTexInfo, false);\n")
+    function("            DWORD                   Flags) {\n" + lock + "\n",
+             "    UINT Subresource = pResource->CalcSubresource(Face, MipLevel);\n", "\n    CopyTouch(pResource, true);\n")
+    function("        D3D9CommonTexture*      pResource,\n        UINT                    Subresource) {\n\n",
+             "    const Rc<DxvkImage> image = pResource->GetImage();\n    auto formatInfo  = lookupFormatInfo(image->info().format);\n",
+             "    CopyTouch(pResource, true);\n")
+    before = "    Rc<DxvkImageView> rtView = dst->GetRenderTargetView(false);\n\n    VkClearValue clearValue;\n    DecodeD3DCOLOR(Color, clearValue.color.float32);\n"
+    replace(device, before, "    CopyTouch(dstTextureInfo, true);\n\n" + before)
+    before = "    D3D9Format backBufferFmt = EnumerateFormat(pPresentationParameters->BackBufferFormat);\n    bool unlockedFormats = m_implicitSwapchain != nullptr"
+    replace(device, before, "    CopyAll();\n" + before)
+    # Whoever waits for the CS thread or the GPU must not have the CS thread wait for a word from here.
+    before = "    m_csThread.synchronize(SequenceNumber);\n"
+    replace(device, before, "    CopyNeeded(nullptr);\n" + before)
+    before = "    uint64_t chunkId = GetCurrentSequenceNumber();\n    uint64_t submissionId = m_submissionFence->value();\n\n    if (m_flushTracker.considerFlush("
+    replace(device, before, "    if (FlushType == GpuFlushType::ImplicitSynchronization || FlushType == GpuFlushType::ExplicitFlush)\n"
+            "      CopyNeeded(nullptr);\n\n" + before)
+
+
+def clears_and_submits(replace, d3d9):
+    """Partial depth clears inside the next pass, and no submission of DXVK's own choice while a pass goes on."""
+    device = d3d9 / "d3d9_device.cpp"
+    before = "    // This becomes pretty unreadable in one singular if statement...\n"
+    replace(device, before, "    ClearRelease();\n    if (ClearHold(Flags, Count && pRects, offset, extent, Z, Stencil))\n      return D3D_OK;\n\n" + before)
+    before = "      BindFramebuffer();\n\n    if (m_flags.test(D3D9DeviceFlag::DirtyViewportScissor))\n      BindViewportAndScissor();\n"
+    replace(device, before, before.replace("      BindFramebuffer();\n\n", "      BindFramebuffer();\n    if (unlikely(m_clearHeld.view != nullptr))\n      ClearRelease();\n\n"))
+    replace(device, "    CopyAll();\n", "    ClearRelease();\n    CopyAll();\n")
+    # Copies of any kind, ResolveZ among them.
+    for before in ("    CopyTouch(srcTextureInfo, false);\n    CopyTouch(dstTextureInfo, true);\n",
+                   "    m_passBroken = true;\n    m_stencilZero = nullptr;\n\n    const D3D9_COMMON_TEXTURE_DESC* srcDesc"):
+        replace(device, before, "    ClearRelease();\n" + before)
+    before = "    uint64_t chunkId = GetCurrentSequenceNumber();\n    uint64_t submissionId = m_submissionFence->value();\n\n    if (m_flushTracker.considerFlush("
+    replace(device, before, "    if (SubmitLater(FlushType))\n      return;\n\n" + before)
+
+
+def blank_draws(replace, d3d9):
+    """Draws without any effect are left out (BlankDraw in dxvk/panvk_device.inc)."""
+    device = d3d9 / "d3d9_device.cpp"
+    skip = "    if (unlikely(BlankDraw()))\n      return D3D_OK;\n\n"
+    for before in ("    bool dynamicSysmemVBOs;\n    uint32_t firstIndex     = 0;\n    int32_t baseVertexIndex = 0;\n"
+                   "    uint32_t vertexCount    = GetVertexCount(",
+                   "    bool dynamicSysmemVBOs;\n    bool dynamicSysmemIBO;\n"):
+        replace(device, before, skip + before)
+    # These two leave the first stream, and the second one the index buffer, unset.
+    prepare = ("    PrepareDraw(PrimitiveType, false, false);\n\n"
+               "    uint32_t vertexCount = GetVertexCount(PrimitiveType, PrimitiveCount);\n\n")
+    stream = ("    if (unlikely(BlankDraw())) {\n      m_state.vertexBuffers[0].vertexBuffer = nullptr;\n"
+              "      m_state.vertexBuffers[0].offset       = 0;\n      m_state.vertexBuffers[0].stride       = 0;\n")
+    for after, indices in (("    const uint32_t dataSize = GetUPDataSize(", ""),
+                           ("    const uint32_t vertexDataSize = GetUPDataSize(", "      m_state.indices = nullptr;\n")):
+        replace(device, prepare + after, stream + indices + "      return D3D_OK;\n    }\n\n" + prepare + after)
+    lock = "(D3D9Query* pQuery) {\n    D3D9DeviceLock lock = LockDevice();\n"
+    replace(device, "::Begin" + lock, "::Begin" + lock + "    m_queriesOpen.push_back(pQuery);\n")
+    replace(device, "::End" + lock, "::End" + lock + "    m_queriesOpen.erase(std::remove(m_queriesOpen.begin(), "
+            "m_queriesOpen.end(), pQuery), m_queriesOpen.end());\n")
+
+
+def swapped_images(replace, dxvk):
+    """A whole copy of a render target gives the target the source's memory (dxvk/panvk_swap.inc)."""
+    image, view = dxvk / "dxvk_image.h", dxvk / "dxvk_image.cpp"
+    replace(image, "namespace dxvk {\n\n  class DxvkImageView;\n",
+            "#include <atomic>\n#include <mutex>\n#include <unordered_map>\n\nnamespace dxvk {\n\n  class DxvkImageView;\n")
+    replace(image, "    DxvkPhysicalImage     m_image;\n", """    DxvkPhysicalImage     m_image;
+
+    // Names the memory and the Vulkan image, which two images can exchange, see dxvk_panvk_swap.inc. The lock
+    // covers the exchange and the creation of views, which other threads do.
+    uint64_t              m_storage = nextStorage();
+    static uint64_t nextStorage() { static std::atomic<uint64_t> n = { 0u }; return ++n; }
+    static std::mutex& storageLock() { static std::mutex m; return m; }
+""")
+    replace(image, "    VkImageView             m_views[ViewCount];\n\n", """    VkImageView             m_views[ViewCount];
+
+    // The views of the storage the image has now, and those of other storage it had.
+    struct Views { VkImageView handles[ViewCount]; };
+    uint64_t                            m_viewStorage = 0;
+    std::unordered_map<uint64_t, Views> m_otherViews;
+    void createViews();
+    void followStorage();
+
+""")
+    replace(image, "        viewType = m_info.type;\n      return m_views[viewType];\n",
+            "        viewType = m_info.type;\n"
+            "      if (unlikely(m_viewStorage != m_image->m_storage))\n        const_cast<DxvkImageView*>(this)->followStorage();\n"
+            "      return m_views[viewType];\n")
+    replace(view, "  : m_vkd(vkd), m_image(image), m_info(info) {\n    for (uint32_t i = 0; i < ViewCount; i++)\n      m_views[i] = VK_NULL_HANDLE;\n",
+            """  : m_vkd(vkd), m_image(image), m_info(info) {
+    std::lock_guard<std::mutex> lock(DxvkImage::storageLock());
+    createViews();
+  }
+
+
+  void DxvkImageView::followStorage() {
+    std::lock_guard<std::mutex> lock(DxvkImage::storageLock());
+    Views& old = m_otherViews[m_viewStorage];
+    std::copy(std::begin(m_views), std::end(m_views), std::begin(old.handles));
+    auto known = m_otherViews.find(m_image->m_storage);
+    if (known == m_otherViews.end())
+      return createViews();
+    std::copy(std::begin(known->second.handles), std::end(known->second.handles), std::begin(m_views));
+    m_otherViews.erase(known);
+    m_viewStorage = m_image->m_storage;
+  }
+
+
+  void DxvkImageView::createViews() {
+    m_viewStorage = m_image->m_storage;
+    for (uint32_t i = 0; i < ViewCount; i++)
+      m_views[i] = VK_NULL_HANDLE;
+""")
+    replace(view, "      m_vkd->vkDestroyImageView(m_vkd->device(), m_views[i], nullptr);\n",
+            "      m_vkd->vkDestroyImageView(m_vkd->device(), m_views[i], nullptr);\n"
+            "    for (const auto& other : m_otherViews)\n      for (VkImageView handle : other.second.handles)\n"
+            "        m_vkd->vkDestroyImageView(m_vkd->device(), handle, nullptr);\n")
+
+    # The draw that fills the source again needs a pipeline that fits a pass with a depth target.
+    header, source = dxvk / "dxvk_meta_copy.h", dxvk / "dxvk_meta_copy.cpp"
+    replace(dxvk / "meson.build", "  'shaders/dxvk_copy_color_2d.frag',\n", "  'shaders/dxvk_copy_color_2d.frag',\n  'shaders/dxvk_panvk_preload.frag',\n")
+    replace(header, "    VkSampleCountFlagBits samples;\n\n    bool eq", "    VkSampleCountFlagBits samples;\n    bool                  preload = false;       // see dxvk_panvk_swap.inc\n"
+            "    VkFormat              depth   = VK_FORMAT_UNDEFINED;\n\n    bool eq")
+    replace(header, "          && this->samples  == other.samples;\n", "          && this->samples  == other.samples\n          && this->preload  == other.preload\n          && this->depth    == other.depth;\n")
+    replace(header, "           ^ (uint32_t(samples) << 4)\n", "           ^ (uint32_t(samples) << 4)\n           ^ (uint32_t(depth)   << 20) ^ (uint32_t(preload) << 7)\n")
+    replace(header, "            VkSampleCountFlagBits dstSamples);\n", "            VkSampleCountFlagBits dstSamples,\n            bool                  preload = false,\n            VkFormat              depth   = VK_FORMAT_UNDEFINED);\n")
+    replace(header, "    FragShaders m_color;\n", "    VkShaderModule m_preload = VK_NULL_HANDLE;\n\n    FragShaders m_color;\n")
+    replace(source, "#include <dxvk_copy_color_2d.h>\n", "#include <dxvk_copy_color_2d.h>\n#include <dxvk_panvk_preload.h>\n")
+    replace(source, "          VkSampleCountFlagBits dstSamples) {\n", "          VkSampleCountFlagBits dstSamples,\n          bool                  preload,\n          VkFormat              depth) {\n")
+    replace(source, "    key.samples  = dstSamples;\n", "    key.samples  = dstSamples;\n    key.preload  = preload;\n    key.depth    = depth;\n")
+    replace(source, "    m_vkd->vkDestroyShaderModule(m_vkd->device(), m_depthStencil.fragMs, nullptr);\n",
+            "    m_vkd->vkDestroyShaderModule(m_vkd->device(), m_preload, nullptr);\n    m_vkd->vkDestroyShaderModule(m_vkd->device(), m_depthStencil.fragMs, nullptr);\n")
+    before = "    stages[stageCount++] = VkPipelineShaderStageCreateInfo {\n      VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,\n      VK_SHADER_STAGE_FRAGMENT_BIT, psModule, \"main\" };\n"
+    replace(source, before, "    if (key.preload) {\n      if (!m_preload)\n        m_preload = createShaderModule(dxvk_panvk_preload);\n      psModule = m_preload;\n    }\n\n" + before)
+    replace(source, "    VkGraphicsPipelineCreateInfo info = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &rtState };\n",
+            """    VkPipelineDepthStencilStateCreateInfo dsUnused = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
+    if (key.preload && key.depth) {
+      const auto depthAspect = lookupFormatInfo(key.depth)->aspectMask;
+      if (depthAspect & VK_IMAGE_ASPECT_DEPTH_BIT)
+        rtState.depthAttachmentFormat = key.depth;
+      if (depthAspect & VK_IMAGE_ASPECT_STENCIL_BIT)
+        rtState.stencilAttachmentFormat = key.depth;
+    }
+
+    VkGraphicsPipelineCreateInfo info = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &rtState };
+""")
+    replace(source, "    info.pDynamicState          = &dynState;\n    info.layout                 = pipelineLayout;\n    info.basePipelineIndex      = -1;\n    \n    VkPipeline result = VK_NULL_HANDLE;\n    if (m_vkd->vkCreateGraphicsPipelines(",
+            "    if (key.preload && key.depth)\n      info.pDepthStencilState   = &dsUnused;\n"
+            "    info.pDynamicState          = &dynState;\n    info.layout                 = pipelineLayout;\n    info.basePipelineIndex      = -1;\n    \n    VkPipeline result = VK_NULL_HANDLE;\n    if (m_vkd->vkCreateGraphicsPipelines(")
+
+    context, code = dxvk / "dxvk_context.h", dxvk / "dxvk_context.cpp"
+    replace(context, "    void setPassArea(const PassRect& area, const Rc<DxvkImage>& image) {\n", """    // PanVK, see dxvk_panvk_swap.inc
+    bool swapCopy(const Rc<DxvkImage>& dst, const Rc<DxvkImage>& src);
+
+    void setPassArea(const PassRect& area, const Rc<DxvkImage>& image) {
+""")
+    replace(context, "    PassRect      m_passWant, m_passArea;\n", """    PassRect      m_passWant, m_passArea;
+
+    // After swapCopy: the image whose content is still only in the other one. No render pass is open until then.
+    Rc<DxvkImage> m_swapEmpty, m_swapFull;
+    void swapFinish(const DxvkImage* used);
+    bool swapFits(const DxvkFramebufferInfo& framebuffer, const DxvkRenderPassOps& ops) const;
+    void swapPreload(const DxvkFramebufferInfo& framebuffer);
+
+""")
+    before = "  void DxvkContext::startRenderPass() {\n    if (!m_flags.test(DxvkContextFlag::GpRenderPassBound)) {\n"
+    replace(code, before, "#include \"dxvk_panvk_swap.inc\"\n\n" + before +
+            "      if (unlikely(m_swapEmpty != nullptr) && m_state.om.framebufferInfo.findAttachmentImage(m_swapEmpty.ptr()) < 0)\n        swapFinish(nullptr);\n\n")
+    replace(dxvk / "dxvk_framebuffer.h", "    int32_t findAttachment(const Rc<DxvkImageView>& view) const;\n", """    int32_t findAttachmentImage(const DxvkImage* image) const {
+      for (uint32_t i = 0; i < m_attachmentCount; i++)
+        if (getAttachment(i).view->image().ptr() == image)
+          return int32_t(i);
+      return -1;
+    }
+
+    int32_t findAttachment(const Rc<DxvkImageView>& view) const;
+""")
+    before = "    const DxvkFramebufferSize fbSize = framebufferInfo.size();\n\n    this->renderPassEmitInitBarriers(framebufferInfo, ops);\n"
+    replace(code, before, """    bool preload = false;
+    if (unlikely(m_swapEmpty != nullptr)) {
+      preload = swapFits(framebufferInfo, ops);
+      if (!preload)
+        swapFinish(nullptr);
+    }
+
+""" + before)
+    before = "    VkRenderingInfo renderingInfo = { VK_STRUCTURE_TYPE_RENDERING_INFO };\n    renderingInfo.renderArea.offset = VkOffset2D { 0, 0 };\n    renderingInfo.renderArea.extent = VkExtent2D { fbSize.width, fbSize.height };\n"
+    replace(code, before, "    if (preload)   // drawn below instead\n      colorInfos[0].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;\n\n" + before)
+    before = "    for (uint32_t i = 0; i < framebufferInfo.numAttachments(); i++) {\n      m_cmd->trackResource<DxvkAccess::None> (framebufferInfo.getAttachment(i).view);\n"
+    replace(code, before, "    if (preload)\n      swapPreload(framebufferInfo);\n\n" + before)
+    # Everything else that touches one of the two.
+    before = "    // Images that can't be used as attachments are always in their\n    // default layout, so we don't have to do anything in this case\n"
+    replace(code, before, "    if (unlikely(m_swapEmpty != nullptr))\n      swapFinish(image.ptr());\n\n" + before)
+    before = "  bool DxvkContext::commitComputeState() {\n    this->spillRenderPass(false);\n"
+    replace(code, before, before + "    if (unlikely(m_swapEmpty != nullptr))\n      swapFinish(nullptr);\n")
+    before = "    DxvkColorAttachmentOps colorOp;\n    colorOp.loadOp        = VK_ATTACHMENT_LOAD_OP_LOAD;\n    colorOp.loadLayout    = imageView->imageInfo().layout;\n"
+    replace(code, before, "    if (unlikely(m_swapEmpty != nullptr) && attachmentIndex < 0)\n      swapFinish(imageView->image().ptr());\n\n" + before)
+    before = "    if (attachmentIndex < 0) {\n      this->spillRenderPass(false);\n\n      if (m_execBarriers.isImageDirty(imageView->image(), imageView->imageSubresources(), DxvkAccess::Write))\n"
+    replace(code, before, "    if (unlikely(m_swapEmpty != nullptr) && attachmentIndex < 0)\n      swapFinish(imageView->image().ptr());\n\n" + before)
+
+
 def apply(work, root, replace, write):
     for name, place in FILES.items():
         write(work / place, (root / "dxvk" / name).read_bytes())
@@ -256,3 +526,7 @@ def apply(work, root, replace, write):
     whole_passes(replace, dxvk, d3d9)
     etc2_textures(replace, dxvk, d3d9)
     ordinary_memory(replace, d3d9)
+    unread_copies(replace, d3d9)
+    clears_and_submits(replace, d3d9)
+    blank_draws(replace, d3d9)
+    swapped_images(replace, dxvk)

@@ -64,6 +64,8 @@
     const bool same = pair && !m_passBroken && m_pass.rt == now.rt && m_pass.ds == now.ds;
     if (same && m_pass.color == now.color && m_pass.depth == now.depth)
       return;   // nothing new, the decision stands
+    if (!same)
+      SubmitNow();
 
     if (m_passStep) {
       m_passGuess[m_passStep] = same && ((m_pass.color && now.depth) || (m_pass.depth && now.color));
@@ -86,13 +88,91 @@
     m_passBroken = false;
   }
 
+  /* A draw that writes no color, has no depth and stencil buffer and is not counted by a query. Interfaces draw their
+   * masks this way when the target they are shown on has no stencil buffer. A Mali GPU can take hundreds of
+   * milliseconds for one. */
+  bool D3D9DeviceEx::BlankDraw() const {
+    if (!m_panvk.blank || m_state.depthStencil != nullptr || !m_queriesOpen.empty())
+      return false;
+    for (uint32_t i = 0; i < m_state.renderTargets.size(); i++)
+      if (m_state.renderTargets[i] != nullptr && m_state.renderStates[ColorWriteIndex(i)] != 0)
+        return false;
+    return true;
+  }
+
+  /* A clear of part of the depth target. DXVK gives it a pass of its own unless the targets of the last draw happen to
+   * be those of the next one. Here it waits for the next draw and is recorded right before it, when the draw's targets
+   * are bound. The order of the commands stays the same: everything else that could look at the image first records it. */
+  bool D3D9DeviceEx::ClearHold(DWORD flags, bool rects, VkOffset3D offset, VkExtent3D extent, float z, DWORD stencil) {
+    if (!m_panvk.clears || rects || (flags & D3DCLEAR_TARGET) || m_state.depthStencil == nullptr || !extent.width || !extent.height)
+      return false;
+    D3D9Surface* ds = m_state.depthStencil.ptr();
+    const D3D9Format format = ds->GetCommonTexture()->Desc()->Format;
+    const auto size = ds->GetSurfaceExtent();
+    if (format == D3D9Format::D16_LOCKABLE || format == D3D9Format::D32F_LOCKABLE || format == D3D9Format::D32_LOCKABLE
+     || format == D3D9Format::S8_LOCKABLE || offset.x < 0 || offset.y < 0
+     || uint32_t(offset.x) >= size.width || uint32_t(offset.y) >= size.height)
+      return false;
+    extent.width  = std::min(extent.width,  size.width  - offset.x);
+    extent.height = std::min(extent.height, size.height - offset.y);
+    if (extent.width == size.width && extent.height == size.height)
+      return false;   // DXVK makes this one part of the next pass itself
+
+    VkImageAspectFlags aspect = 0;
+    if (flags & D3DCLEAR_ZBUFFER) aspect |= VK_IMAGE_ASPECT_DEPTH_BIT;
+    if (flags & D3DCLEAR_STENCIL) aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
+    aspect &= lookupFormatInfo(ds->GetCommonTexture()->GetFormatMapping().FormatColor)->aspectMask;
+    if (!aspect)
+      return false;
+    VkClearValue value = { };
+    value.depthStencil = { z, stencil };
+    m_clearHeld = { ds->GetDepthStencilView(), offset, extent, aspect, value };
+    return true;
+  }
+
+  void D3D9DeviceEx::ClearRelease() {
+    if (m_clearHeld.view == nullptr)
+      return;
+    EmitCs([c = std::move(m_clearHeld)] (DxvkContext* ctx) {
+      ctx->clearImageView(c.view, c.offset, c.extent, c.aspect, c.value);
+    });
+    m_clearHeld.view = nullptr;
+    m_areaKnown = false;   // the clear may have widened the area of the pass
+  }
+
+  /* Whether a submission that DXVK would only like to make waits until the pass is over. It would cut the pass in two,
+   * and both halves store and load all targets. Many recorded commands do not wait. */
+  bool D3D9DeviceEx::SubmitLater(GpuFlushType type) {
+    if (!m_panvk.submits || m_passBroken || (type != GpuFlushType::ImplicitWeakHint && type != GpuFlushType::ImplicitStrongHint))
+      return false;
+    const uint64_t now = GetCurrentSequenceNumber();
+    if (!m_submitSince) {
+      m_submitSince = std::max<uint64_t>(now, 1);
+      m_submitHint  = type;
+    }
+    m_submitHint = std::min(m_submitHint, type);
+    return now - m_submitSince < 16;
+  }
+
+  // The pass is over.
+  void D3D9DeviceEx::SubmitNow() {
+    if (!m_submitSince)
+      return;
+    m_submitSince = 0;
+    m_passBroken = true;
+    ConsiderFlush(m_submitHint);
+  }
+
   // From the swap chain, once per frame and under the device lock.
   void D3D9DeviceEx::PanvkFrame() {
     if (!m_panvk.active)
       return;
+    ClearRelease();
+    m_submitSince = 0;   // presenting submits
     if (m_passStep) { m_passGuess[m_passStep] = false; m_passStep = 0; }
     m_passBroken = true;
     m_passSeen.clear();
+    CopyFrame();
     if (m_passGuess.size() > 4096)
       m_passGuess.clear();
     m_stencilZero = nullptr;   // also lets go of the image
@@ -120,13 +200,39 @@
       { float(vp.X), float(vp.Y), float(vp.Width), float(vp.Height) }, extent.width, extent.height, &m_volume);
   }
 
+  // The part of the targets that the viewport lets a draw reach, in whole tiles; empty when that is all of them.
+  PassRect D3D9DeviceEx::PassViewport() const {
+    PassRect r;
+    if (!m_panvk.areas)
+      return r;
+    uint32_t width = 0, height = 0;
+    auto size = [&] (const D3D9Surface* s) {
+      if (s == nullptr) return;
+      const auto e = s->GetSurfaceExtent();
+      width = std::max(width, e.width);
+      height = std::max(height, e.height);
+    };
+    for (const auto& rt : m_state.renderTargets)
+      size(rt.ptr());
+    size(m_state.depthStencil.ptr());
+    const D3DVIEWPORT9& vp = m_state.viewport;
+    const uint64_t x1 = (uint64_t(vp.X) + vp.Width + 31) & ~31ull, y1 = (uint64_t(vp.Y) + vp.Height + 31) & ~31ull;
+    r.x0 = int32_t(std::min<uint64_t>(vp.X & ~31u, width));
+    r.y0 = int32_t(std::min<uint64_t>(vp.Y & ~31u, height));
+    r.x1 = int32_t(std::min<uint64_t>(x1, width));
+    r.y1 = int32_t(std::min<uint64_t>(y1, height));
+    if (r.full() || (!r.x0 && !r.y0 && uint32_t(r.x1) == width && uint32_t(r.y1) == height))
+      r = PassRect();
+    return r;
+  }
+
   /* Before every draw. m_stencilZero is the depth image whose stencil is 0 everywhere outside m_stencilMarked, so a
    * pass that only marks a volume needs no more than the volume's box, and the clear after it no more than the mark. */
   void D3D9DeviceEx::ShadowPassDraw() {
-    if (!m_panvk.shadowBoxes)
+    if (!m_panvk.shadowBoxes && !m_panvk.areas)
       return;
     PassRect want;
-    if (m_state.renderStates[D3DRS_STENCILENABLE] && m_state.depthStencil != nullptr && m_stencilZero != nullptr
+    if (m_panvk.shadowBoxes && m_state.renderStates[D3DRS_STENCILENABLE] && m_state.depthStencil != nullptr && m_stencilZero != nullptr
      && m_state.depthStencil->GetCommonTexture()->GetImage() == m_stencilZero) {
       if (m_volumeKnown) {
         want = m_volume;
@@ -136,13 +242,16 @@
       }
     }
     m_volumeKnown = false;
-    if (m_areaKnown && want.full() && m_area.full())
-      return;
-    m_area = want;
-    m_areaKnown = true;
     Rc<DxvkImage> image;
     if (!want.full())
       image = m_stencilZero;
+    else
+      want = PassViewport();
+    if (m_areaKnown && want == m_area && image.ptr() == m_areaImage)
+      return;
+    m_area = want;
+    m_areaImage = image.ptr();   // only compared
+    m_areaKnown = true;
     EmitCs([cWant = want, cImage = std::move(image)] (DxvkContext* ctx) {
       ctx->setPassArea(cWant, cImage);
     });
@@ -150,9 +259,9 @@
 
   // True when the clear is done: only the part that shadow volumes have marked needs it.
   bool D3D9DeviceEx::ShadowPassClear(DWORD flags, bool rects, VkOffset3D offset, VkExtent3D extent, DWORD stencil) {
+    m_areaKnown = false;
     if (!m_panvk.shadowBoxes)
       return false;
-    m_areaKnown = false;
     if (!(flags & D3DCLEAR_STENCIL) || m_state.depthStencil == nullptr)
       return false;
     D3D9Surface* ds = m_state.depthStencil.ptr();
