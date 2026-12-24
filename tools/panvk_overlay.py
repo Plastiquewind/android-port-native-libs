@@ -236,6 +236,17 @@ def etc2_textures(replace, dxvk, d3d9):
 """ + "".join("  " + line for line in before.splitlines(True)))
 
 
+def ordinary_memory(replace, d3d9):
+    """Managed and system memory textures in ordinary memory. PanVK has no memory type that is both coherent and
+    cached, which DXVK asks for, so their buffers land in uncached memory. The CPU reads that very slowly, and each
+    lock and each upload reads the whole texture: a video's picture spent most of a frame there. This is the mode
+    upstream uses in 32-bit Windows builds; elsewhere it never unmaps anything."""
+    before = "    if (m_desc.Pool == D3DPOOL_SYSTEMMEM || m_desc.Pool == D3DPOOL_SCRATCH)\n      return D3D9_COMMON_TEXTURE_MAP_MODE_SYSTEMMEM;\n"
+    replace(d3d9 / "d3d9_common_texture.cpp", before,
+            "    if (m_desc.Pool != D3DPOOL_DEFAULT && m_device->GetDXVKDevice()->adapter()->panvkTuning().ram)\n"
+            "      return D3D9_COMMON_TEXTURE_MAP_MODE_UNMAPPABLE;\n\n" + before)
+
+
 def apply(work, root, replace, write):
     for name, place in FILES.items():
         write(work / place, (root / "dxvk" / name).read_bytes())
@@ -244,3 +255,4 @@ def apply(work, root, replace, write):
     memory_blocks(replace, dxvk)
     whole_passes(replace, dxvk, d3d9)
     etc2_textures(replace, dxvk, d3d9)
+    ordinary_memory(replace, d3d9)

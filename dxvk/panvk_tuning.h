@@ -20,6 +20,7 @@ namespace dxvk {
     bool chunks      = false;  // memory comes in blocks of at most 32 MiB
     bool awake       = false;  // the CPU core that takes the GPU's interrupts does not sleep while frames are shown
     bool wait        = false;  // a short sleep between polls of an unfinished query instead of none
+    bool ram         = false;  // textures the CPU reads again are kept in ordinary memory until their upload
     bool newer       = false;  // driver switches for command-stream GPUs that its author leaves off
 
     static bool named(const char* list, const char* name) {
@@ -41,6 +42,7 @@ namespace dxvk {
       t.chunks      = !named(list, "chunks");
       t.awake       = !named(list, "awake");
       t.wait        = !named(list, "wait");
+      t.ram         = !named(list, "ram");
       t.newer       = !named(list, "newer");
       return t;
     }
@@ -75,7 +77,7 @@ namespace dxvk {
       std::string s;
       auto add = [&] (bool on, const char* name) { if (on) { if (!s.empty()) s += ", "; s += name; } };
       add(marking, "marking"); add(join, "join"); add(shadowBoxes, "boxes"); add(etc2, "etc2");
-      add(chunks, "chunks"); add(awake, "awake"); add(wait, "wait"); add(newer, "newer");
+      add(chunks, "chunks"); add(awake, "awake"); add(wait, "wait"); add(ram, "ram"); add(newer, "newer");
       return s.empty() ? "nothing" : s;
     }
   };
