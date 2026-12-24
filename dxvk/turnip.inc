@@ -1,11 +1,13 @@
 /* The caller retains this process-lifetime custom loader before creating DXVK. `custom` is the
  * player's own driver chosen in the launcher (PORT_TURNIP_DRIVER, a full path), else the port's
  * libport_turnip.so beside the native libraries; adrenotools' hooks stay the port's either way.
- * void_open_panvk does the same for Mesa's PanVK on Arm Mali GPUs; the port has none, so the player's is required. */
+ * void_open_panvk does the same for Mesa's PanVK on Arm Mali GPUs, whose library is
+ * libport_panvk.so in ports that ship one. */
 #pragma once
 #include <vulkan/vulkan.h>
 #include <dlfcn.h>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -18,9 +20,10 @@ inline bool void_is_panvk(uint32_t vendor,VkDriverId id) { return vendor==0x13B5
 
 inline PFN_vkGetInstanceProcAddr void_open_mesa(bool panvk,const char *directory,const char *custom,char *error,size_t error_size) {
   const char *name=panvk?"PanVK":"Turnip";
-  if(panvk&&(!custom||*custom!='/')){snprintf(error,error_size,"PanVK needs a driver chosen in the launcher");return nullptr;}
+  /* Some PanVK builds write diagnostic files into the player's Download folder at every start; set values win. */
+  if(panvk){setenv("PANVK_DISPLAY_DIAG","0",0);setenv("PANVK_MEMTRACK","0",0);}
   if(!directory||!*directory){snprintf(error,error_size,"%s native library directory is empty",name);return nullptr;}
-  std::string path=std::string(directory)+"/",folder=path,driver="libport_turnip.so";
+  std::string path=std::string(directory)+"/",folder=path,driver=panvk?"libport_panvk.so":"libport_turnip.so";
   if(custom&&*custom=='/'){std::string own=custom;auto slash=own.find_last_of('/');folder=own.substr(0,slash+1);driver=own.substr(slash+1);}
   void *helper=dlopen((path+"libadrenotools.so").c_str(),RTLD_NOW|RTLD_LOCAL);
   using Open=void*(*)(int,int,const char*,const char*,const char*,const char*,const char*,void**);
