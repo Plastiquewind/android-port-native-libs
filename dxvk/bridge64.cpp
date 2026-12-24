@@ -477,19 +477,21 @@ extern "C" uint64_t void_dxvk64_native_create9(uint32_t sdk) {
     display_width=render_dimension("VOID_RENDER_WIDTH",640);display_height=render_dimension("VOID_RENDER_HEIGHT",480);
     if(const char *limit=getenv("VOID_FPS_LIMIT"))setenv("DXVK_FRAME_RATE",limit,1);
     void *library=dlopen("libdxvk_d3d9.so",RTLD_NOW|RTLD_LOCAL);if(!library){void_dxvk64_host_log(dlerror());return 0;}
-    if(const char *turnip=getenv("VOID_DXVK_TURNIP");turnip&&!strcmp(turnip,"1")) {
+    const auto wanted=[](const char *key){const char *value=getenv(key);return value&&!strcmp(value,"1");};
+    if(const bool panvk=wanted("VOID_DXVK_PANVK");panvk||wanted("VOID_DXVK_TURNIP")) {
+      const std::string name=panvk?"PanVK":"Turnip";
       Dl_info info{};char error[512]{};
-      if(!dladdr(reinterpret_cast<void*>(&void_dxvk64_native_create9),&info)||!info.dli_fname){void_dxvk64_host_log("Turnip cannot locate native library directory");return 0;}
+      if(!dladdr(reinterpret_cast<void*>(&void_dxvk64_native_create9),&info)||!info.dli_fname){void_dxvk64_host_log((name+" cannot locate native library directory").c_str());return 0;}
       std::string directory=info.dli_fname;auto slash=directory.find_last_of('/');
-      if(slash==std::string::npos){void_dxvk64_host_log("Turnip native library directory is invalid");return 0;}
+      if(slash==std::string::npos){void_dxvk64_host_log((name+" native library directory is invalid").c_str());return 0;}
       directory.resize(slash);
       const char *custom=getenv("PORT_TURNIP_DRIVER");
-      if(custom&&*custom)void_dxvk64_host_log((std::string("Turnip: the launcher's own driver ")+custom).c_str());
-      auto loader=void_open_turnip(directory.c_str(),custom,error,sizeof error);
+      if(custom&&*custom)void_dxvk64_host_log((name+": the launcher's own driver "+custom).c_str());
+      auto loader=(panvk?void_open_panvk:void_open_turnip)(directory.c_str(),custom,error,sizeof error);
       using SetLoader=void(*)(PFN_vkGetInstanceProcAddr);
       auto set_loader=reinterpret_cast<SetLoader>(dlsym(library,"void_dxvk_set_vulkan_loader"));
       if(!loader||!set_loader){void_dxvk64_host_log(loader?"DXVK custom-loader callback unavailable":error);return 0;}
-      set_loader(loader);void_dxvk64_host_log("Using verified Turnip Vulkan1.3 custom driver; system driver retained");
+      set_loader(loader);void_dxvk64_host_log(("Using verified "+name+" Vulkan1.3 custom driver; system driver retained").c_str());
     }
     using Callbacks=void(*)(int(*)(uint32_t*,uint32_t*,uint32_t*),void(*)(const void*,uint64_t,int32_t),void(*)());
     auto callbacks=reinterpret_cast<Callbacks>(dlsym(library,"void_dxvk_set_callbacks_v2"));
