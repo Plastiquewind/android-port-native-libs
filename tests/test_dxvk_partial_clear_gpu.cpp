@@ -95,10 +95,11 @@ int main(int argc, char** argv) {
       for (int y = q.top; y < q.bottom; y++) for (int x = q.left; x < q.right; x++) { if (what != 1) c[rt][y * S + x] = col; if (what) z[ds][y * S + x] = v; }
       if (n(2)) dev->SetViewport(&all);
     } else if (op < 13) {                           // draw a rectangle, plain or with the picture of another target
-      const int from = n(3) ? -1 : (rt + 1 + n(Colors - 1)) % Colors; const float d = (1 + 2 * n(8)) / 16.0f; count[1]++;
+      const int from = n(3) ? -1 : (rt + 1 + n(Colors - 1)) % Colors; const float d = (1 + 2 * n(8)) / 16.0f; const bool test = n(3); count[1]++;
+      dev->SetRenderState(D3DRS_ZENABLE, test); dev->SetRenderState(D3DRS_ZWRITEENABLE, test);
       D3DVIEWPORT9 vp = all; if (n(2)) vp = { DWORD(q.left), DWORD(q.top), DWORD(q.right - q.left), DWORD(q.bottom - q.top), 0, 1 };
       ok(dev->SetViewport(&vp), "SetViewport"); draw(q, d, col, from);
-      for (int y = q.top; y < q.bottom; y++) for (int x = q.left; x < q.right; x++) { const int p = y * S + x; if (d <= z[ds][p]) { z[ds][p] = d; c[rt][p] = from < 0 ? col : c[from][p]; } }
+      for (int y = q.top; y < q.bottom; y++) for (int x = q.left; x < q.right; x++) { const int p = y * S + x; if (!test || d <= z[ds][p]) { if (test) z[ds][p] = d; c[rt][p] = from < 0 ? col : c[from][p]; } }
     } else if (op < 16) {                           // other targets
       rt = n(Colors); ds = n(Depths); dev->SetRenderTarget(0, color[rt]); dev->SetDepthStencilSurface(depth[ds]); count[2]++;
     } else if (op == 16) {                          // copy, whole or a part
