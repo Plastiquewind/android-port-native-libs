@@ -100,11 +100,44 @@
     return true;
   }
 
-  /* A clear of part of the depth target. DXVK gives it a pass of its own unless the targets of the last draw happen to
-   * be those of the next one. Here it waits for the next draw and is recorded right before it, when the draw's targets
-   * are bound. The order of the commands stays the same: everything else that could look at the image first records it. */
-  bool D3D9DeviceEx::ClearHold(DWORD flags, bool rects, VkOffset3D offset, VkExtent3D extent, float z, DWORD stencil) {
-    if (!m_panvk.clears || rects || (flags & D3DCLEAR_TARGET) || m_state.depthStencil == nullptr || !extent.width || !extent.height)
+  /* A clear of part of the targets: of the depth target alone, or of the only colour target with or without depth
+   * (switch "colors"). DXVK gives each target a pass of its own over all of the image, unless the targets of the last
+   * draw happen to be those of the next one. A game that draws its shadow maps into a part of one texture pays that for
+   * every light. Here the clear waits for the next draw and is recorded right before it, when the draw's targets are
+   * bound. The order of the commands stays the same: everything else that could look at the image first records it. */
+  bool D3D9DeviceEx::ClearHold(DWORD flags, bool rects, VkOffset3D offset, VkExtent3D extent, D3DCOLOR color, float z, DWORD stencil) {
+    if (!m_panvk.clears || rects || !extent.width || !extent.height)
+      return false;
+    if (flags & D3DCLEAR_TARGET)
+      return ClearHoldColor(flags, offset, extent, color, z, stencil);
+    return ClearHoldDepth(flags, offset, extent, z, stencil);
+  }
+
+  // Both or neither: the depth part of a clear must not wait while the colour part is recorded, or DXVK's order changes.
+  bool D3D9DeviceEx::ClearHoldColor(DWORD flags, VkOffset3D offset, VkExtent3D extent, D3DCOLOR color, float z, DWORD stencil) {
+    if (!m_panvk.colors || m_boundRTs != 1u || m_state.renderTargets[0] == nullptr || offset.x < 0 || offset.y < 0)
+      return false;
+    D3D9Surface* rt = m_state.renderTargets[0].ptr();
+    D3D9CommonTexture* tex = rt->GetCommonTexture();
+    const Rc<DxvkImageView> view = rt->GetRenderTargetView(m_state.renderStates[D3DRS_SRGBWRITEENABLE]);
+    const auto size = rt->GetSurfaceExtent();
+    if (view == nullptr || !CopyFits(tex) || uint32_t(offset.x) >= size.width || uint32_t(offset.y) >= size.height)
+      return false;
+    const VkExtent3D part = { std::min(extent.width, size.width - offset.x), std::min(extent.height, size.height - offset.y), 1u };
+    if (part.width == size.width && part.height == size.height)
+      return false;   // DXVK makes this one part of the next pass itself
+    CopyClear();   // copies of the target as it was; also records what is held, so before the depth part
+    if ((flags & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL)) && m_state.depthStencil != nullptr
+     && !ClearHoldDepth(flags, offset, extent, z, stencil))
+      return false;
+    VkClearValue value = { };
+    DecodeD3DCOLOR(color, value.color.float32);
+    m_clearHeld.push_back({ view, offset, part, VK_IMAGE_ASPECT_COLOR_BIT, value });
+    return true;
+  }
+
+  bool D3D9DeviceEx::ClearHoldDepth(DWORD flags, VkOffset3D offset, VkExtent3D extent, float z, DWORD stencil) {
+    if (m_state.depthStencil == nullptr)
       return false;
     D3D9Surface* ds = m_state.depthStencil.ptr();
     const D3D9Format format = ds->GetCommonTexture()->Desc()->Format;
@@ -126,17 +159,17 @@
       return false;
     VkClearValue value = { };
     value.depthStencil = { z, stencil };
-    m_clearHeld = { ds->GetDepthStencilView(), offset, extent, aspect, value };
+    m_clearHeld.push_back({ ds->GetDepthStencilView(), offset, extent, aspect, value });
     return true;
   }
 
   void D3D9DeviceEx::ClearRelease() {
-    if (m_clearHeld.view == nullptr)
+    if (likely(m_clearHeld.empty()))
       return;
-    EmitCs([c = std::move(m_clearHeld)] (DxvkContext* ctx) {
-      ctx->clearImageView(c.view, c.offset, c.extent, c.aspect, c.value);
+    EmitCs([cClears = std::exchange(m_clearHeld, { })] (DxvkContext* ctx) {
+      for (const auto& c : cClears)
+        ctx->clearImageView(c.view, c.offset, c.extent, c.aspect, c.value);
     });
-    m_clearHeld.view = nullptr;
     m_areaKnown = false;   // the clear may have widened the area of the pass
   }
 

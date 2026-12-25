@@ -63,8 +63,11 @@ def whole_passes(replace, dxvk, d3d9):
     uint32_t PassKeepsColor() const;
     bool PassKeepsDepth() const;
     void PassDecide();
-    struct { Rc<DxvkImageView> view; VkOffset3D offset; VkExtent3D extent; VkImageAspectFlags aspect; VkClearValue value; } m_clearHeld;
-    bool ClearHold(DWORD flags, bool rects, VkOffset3D offset, VkExtent3D extent, float z, DWORD stencil);
+    struct HeldClear { Rc<DxvkImageView> view; VkOffset3D offset; VkExtent3D extent; VkImageAspectFlags aspect; VkClearValue value; };
+    std::vector<HeldClear> m_clearHeld;
+    bool ClearHold(DWORD flags, bool rects, VkOffset3D offset, VkExtent3D extent, D3DCOLOR color, float z, DWORD stencil);
+    bool ClearHoldColor(DWORD flags, VkOffset3D offset, VkExtent3D extent, D3DCOLOR color, float z, DWORD stencil);
+    bool ClearHoldDepth(DWORD flags, VkOffset3D offset, VkExtent3D extent, float z, DWORD stencil);
     void ClearRelease();
     std::vector<const D3D9Query*> m_queriesOpen;   // begun and not ended; only compared
     bool BlankDraw() const;
@@ -448,12 +451,12 @@ def unread_copies(replace, d3d9):
 
 
 def clears_and_submits(replace, d3d9):
-    """Partial depth clears inside the next pass, and no submission of DXVK's own choice while a pass goes on."""
+    """Partial clears inside the next pass, and no submission of DXVK's own choice while a pass goes on."""
     device = d3d9 / "d3d9_device.cpp"
     before = "    // This becomes pretty unreadable in one singular if statement...\n"
-    replace(device, before, "    ClearRelease();\n    if (ClearHold(Flags, Count && pRects, offset, extent, Z, Stencil))\n      return D3D_OK;\n\n" + before)
+    replace(device, before, "    ClearRelease();\n    if (ClearHold(Flags, Count && pRects, offset, extent, Color, Z, Stencil))\n      return D3D_OK;\n\n" + before)
     before = "      BindFramebuffer();\n\n    if (m_flags.test(D3D9DeviceFlag::DirtyViewportScissor))\n      BindViewportAndScissor();\n"
-    replace(device, before, before.replace("      BindFramebuffer();\n\n", "      BindFramebuffer();\n    if (unlikely(m_clearHeld.view != nullptr))\n      ClearRelease();\n\n"))
+    replace(device, before, before.replace("      BindFramebuffer();\n\n", "      BindFramebuffer();\n    if (unlikely(!m_clearHeld.empty()))\n      ClearRelease();\n\n"))
     replace(device, "    CopyAll();\n", "    ClearRelease();\n    CopyAll();\n")
     # Copies of any kind, ResolveZ among them.
     for before in ("    CopyTouch(srcTextureInfo, false);\n    CopyTouch(dstTextureInfo, true);\n",

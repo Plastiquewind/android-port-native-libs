@@ -68,6 +68,7 @@
 
   // Before anything but a draw or a plain copy uses the texture.
   void D3D9DeviceEx::CopyTouch(D3D9CommonTexture* tex, bool write) {
+    ClearRelease();   // a held clear comes first
     if (likely(m_copiesHeld.empty() && m_copiesOpen.empty()) || tex == nullptr || tex->GetImage() == nullptr)
       return;
     const DxvkImage* image = tex->GetImage().ptr();
@@ -155,6 +156,7 @@
      || d->info().extent != s->info().extent || blit.dstOffsets[0] != at || blit.dstOffsets[1] != end)
       return false;
 
+    ClearRelease();  // or the copy, recorded before a later draw, would come before a held clear of its images
     CopyNeeded(s);   // reads the source, so an earlier copy into it counts
     for (size_t i = 0; i < m_copiesHeld.size(); ) {
       if (m_copiesHeld[i].dst.ptr() == s)

@@ -28,6 +28,7 @@ namespace dxvk {
     bool copies      = false;  // copies of a render target that nothing reads are left out
     bool swaps       = false;  // a whole copy of a render target exchanges the two images' memory instead
     bool clears      = false;  // a clear of part of the depth target happens inside the pass that follows
+    bool colors      = false;  // and so does one of part of the colour target, with or without depth
     bool submits     = false;  // DXVK's own choice when to submit work waits for the end of a pass
     bool areas       = false;  // a render pass covers no more than the viewport of its draws
     bool newer       = false;  // driver switches for command-stream GPUs that its author leaves off
@@ -59,6 +60,7 @@ namespace dxvk {
       t.copies      = !named(list, "copies");
       t.swaps       = !named(list, "swaps") && t.copies;   // only held copies are exchanged
       t.clears      = !named(list, "clears");
+      t.colors      = !named(list, "colors") && t.clears;
       t.submits     = !named(list, "submits") && t.join;   // which knows when a pass goes on
       t.areas       = !named(list, "areas");
       t.newer       = !named(list, "newer");
@@ -96,7 +98,7 @@ namespace dxvk {
       auto add = [&] (bool on, const char* name) { if (on) { if (!s.empty()) s += ", "; s += name; } };
       add(marking, "marking"); add(join, "join"); add(shadowBoxes, "boxes"); add(etc2, "etc2"); add(later, "later"); add(gpu, "gpu");
       add(uploads, "uploads"); add(chunks, "chunks"); add(awake, "awake"); add(wait, "wait"); add(ram, "ram"); add(blank, "blank"); add(copies, "copies");
-      add(swaps, "swaps"); add(clears, "clears");
+      add(swaps, "swaps"); add(clears, "clears"); add(colors, "colors");
       add(submits, "submits"); add(areas, "areas"); add(newer, "newer");
       return s.empty() ? "nothing" : s;
     }
