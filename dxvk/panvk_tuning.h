@@ -18,6 +18,7 @@ namespace dxvk {
     bool shadowBoxes = false;  // shadow volumes limit their render pass to the tiles they can touch
     bool etc2        = false;  // DXT1 and DXT4/5 textures are stored as ETC2
     bool later       = false;  // that conversion happens on other threads while the game goes on
+    bool gpu         = false;  // and that of large textures in a compute shader
     bool chunks      = false;  // memory comes in blocks of at most 32 MiB
     bool awake       = false;  // the CPU core that takes the GPU's interrupts does not sleep while frames are shown
     bool wait        = false;  // a short sleep between polls of an unfinished query instead of none
@@ -47,6 +48,7 @@ namespace dxvk {
       t.shadowBoxes = boxes && !std::strcmp(boxes, "1") && !named(list, "boxes");
       t.etc2        = !named(list, "etc2");
       t.later       = !named(list, "later") && t.etc2;
+      t.gpu         = !named(list, "gpu") && t.etc2;
       t.chunks      = !named(list, "chunks");
       t.awake       = !named(list, "awake");
       t.wait        = !named(list, "wait");
@@ -90,7 +92,7 @@ namespace dxvk {
     std::string describe() const {
       std::string s;
       auto add = [&] (bool on, const char* name) { if (on) { if (!s.empty()) s += ", "; s += name; } };
-      add(marking, "marking"); add(join, "join"); add(shadowBoxes, "boxes"); add(etc2, "etc2"); add(later, "later");
+      add(marking, "marking"); add(join, "join"); add(shadowBoxes, "boxes"); add(etc2, "etc2"); add(later, "later"); add(gpu, "gpu");
       add(chunks, "chunks"); add(awake, "awake"); add(wait, "wait"); add(ram, "ram"); add(blank, "blank"); add(copies, "copies");
       add(swaps, "swaps"); add(clears, "clears");
       add(submits, "submits"); add(areas, "areas"); add(newer, "newer");

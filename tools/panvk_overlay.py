@@ -11,6 +11,7 @@ FILES = {   # overlay file: its place in the DXVK source
     "etc2_convert.h": "src/util/etc2_convert.h",
     "etc2_pool.h": "src/util/etc2_pool.h",
     "panvk_device.inc": "src/d3d9/d3d9_panvk.inc",
+    "panvk_etc2.inc": "src/d3d9/d3d9_panvk_etc2.inc",
     "copy_gate.h": "src/util/copy_gate.h",
     "panvk_copies.inc": "src/d3d9/d3d9_panvk_copies.inc",
     "panvk_swap.inc": "src/dxvk/dxvk_panvk_swap.inc",
@@ -246,7 +247,11 @@ def etc2_textures(replace, dxvk, d3d9):
 """
     replace(device, before, """      const VkFormat stored = pDestTexture->GetFormatMapping().FormatColor;
       if (stored == VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK || stored == VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK) {
-        if (!m_panvk.later) {
+        const uint32_t blocks = extentBlockCount.width * extentBlockCount.height * extentBlockCount.depth;
+        if (Etc2FitsGpu(blocks)) {
+          util::packImageData(slice.mapPtr, srcData, extentBlockCount, formatInfo->elementSize, pitch, pitch * srcTexLevelExtentBlockCount.height);
+          Etc2OnGpu(slice.slice, blocks, stored == VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK);
+        } else if (!m_panvk.later) {
           Etc2Pool::convert(slice.mapPtr, srcData, extentBlockCount.width, extentBlockCount.height, extentBlockCount.depth,
             pitch, pitch * srcTexLevelExtentBlockCount.height, stored == VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK);
         } else if (auto job = Etc2Pool::start(slice.mapPtr, srcData, extentBlockCount.width, extentBlockCount.height, extentBlockCount.depth,
@@ -256,6 +261,29 @@ def etc2_textures(replace, dxvk, d3d9):
         }
       } else
 """ + "".join("  " + line for line in before.splitlines(True)))
+
+
+def etc2_on_gpu(replace, write, root, d3d9):
+    """The same conversion in a compute shader for large textures (dxvk/etc2_convert.comp, dxvk/panvk_etc2.inc)."""
+    source = (root / "dxvk/etc2_convert.comp").read_text(encoding="utf-8")
+    table = "#include \"etc2_alpha.glsl\"\n"
+    first = "#version 450\n"
+    assert table in source and source.startswith(first)
+    source = source.replace(table, (root / "dxvk/etc2_alpha.glsl").read_text(encoding="utf-8"))
+    names = {"d3d9_etc2_dxt1": "true", "d3d9_etc2_dxt5": "false"}
+    for name, bc1 in names.items():
+        # The slot is DXVK's last one, which no D3D9 resource uses.
+        write(d3d9 / f"shaders/{name}.comp",
+              source.replace(first, f"{first}#define BC1 {bc1}\n#define SLOT 1215\n", 1).encode())
+    before = "  'shaders/d3d9_convert_yv12.comp'\n"
+    replace(d3d9 / "meson.build", before, before.rstrip("\n") + "".join(f",\n  'shaders/{name}.comp'" for name in names) + "\n")
+    header, device = d3d9 / "d3d9_device.h", d3d9 / "d3d9_device.cpp"
+    replace(header, "    void PanvkFrame();\n", "    void PanvkFrame();\n\n    // PanVK, see d3d9_panvk_etc2.inc\n    void Etc2Shaders();\n"
+            "    bool Etc2FitsGpu(uint32_t blocks) const;\n    void Etc2OnGpu(const DxvkBufferSlice& slice, uint32_t blocks, bool bc1);\n    Rc<DxvkShader> m_etc2Shader[2];\n")
+    replace(device, "#include \"d3d9_annotation.h\"\n", "#include \"d3d9_annotation.h\"\n#include <d3d9_etc2_dxt1.h>\n#include <d3d9_etc2_dxt5.h>\n")
+    replace(device, "#include \"d3d9_panvk.inc\"\n", "#include \"d3d9_panvk.inc\"\n#include \"d3d9_panvk_etc2.inc\"\n")
+    before = "    m_converter        = new D3D9FormatHelper(m_dxvkDevice);\n"
+    replace(device, before, before + "    Etc2Shaders();\n")
 
 
 def ordinary_memory(replace, d3d9):
@@ -531,6 +559,7 @@ def apply(work, root, replace, write):
     memory_blocks(replace, dxvk)
     whole_passes(replace, dxvk, d3d9)
     etc2_textures(replace, dxvk, d3d9)
+    etc2_on_gpu(replace, write, root, d3d9)
     ordinary_memory(replace, d3d9)
     unread_copies(replace, d3d9)
     clears_and_submits(replace, d3d9)

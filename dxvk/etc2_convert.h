@@ -3,7 +3,6 @@
  * RGBA8 (EAC alpha). A DXT block has at most four colours, so errors are computed per colour, not per pixel, where
  * possible. */
 #include <algorithm>
-#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -278,23 +277,34 @@ struct Etc2 {
     return best;
   }
 
-  /* Eight evenly spaced alpha values: the best table depends only on the two ends, so it is kept. */
+  /* Eight evenly spaced alpha values: the best choice depends only on how far apart the two ends are. An entry holds the
+   * distance from the lower end to the base plus 256 (bits 0 to 9), multiplier and table (10 to 17), and in the second
+   * word the pick of each index. The compute shader has the same table (etc2_alpha.glsl). */
+  static const uint32_t (*spans())[2] {
+    struct Table {
+      uint32_t t[256][2] = { };
+      Table() {
+        for (int d = 1; d < 256; d++) {   // a block with every value twice; its picks sit at pixels 0 to 7
+          const int lo = (255 - d) / 2; uint64_t bits = 0;
+          for (int i = 0; i < 16; i++) bits |= uint64_t(i & 7) << (3 * i);
+          uint8_t s[8] = { uint8_t(lo + d), uint8_t(lo) };
+          for (int i = 0; i < 6; i++) s[2 + i] = uint8_t(bits >> (8 * i));
+          const uint64_t v = searchAlpha(s);
+          t[d][0] = uint32_t(int(v >> 56) - lo + 256) | uint32_t(v >> 48 & 255) << 10;
+          for (int i = 0; i < 8; i++) t[d][1] |= uint32_t(v >> (45 - 3 * ((i & 3) * 4 + (i >> 2))) & 7) << (3 * i);
+        }
+      }
+    };
+    static const Table table;
+    return table.t;
+  }
+
   static uint64_t alpha(const uint8_t* src) {
     if (src[0] <= src[1]) return searchAlpha(src);
-    static std::atomic<uint64_t> known[65536];
-    std::atomic<uint64_t>& slot = known[src[0] << 8 | src[1]];
-    uint64_t k = slot.load(std::memory_order_relaxed);
-    if (!k) {   // a block with every value twice; its picks sit at pixels 0 to 7
-      uint8_t s[8] = { src[0], src[1] }; uint64_t bits = 0;
-      for (int i = 0; i < 16; i++) bits |= uint64_t(i & 7) << (3 * i);
-      for (int i = 0; i < 6; i++) s[2 + i] = uint8_t(bits >> (8 * i));
-      const uint64_t v = searchAlpha(s); k = v >> 48 << 24;
-      for (int i = 0; i < 8; i++) k |= (v >> (45 - 3 * ((i & 3) * 4 + (i >> 2))) & 7) << (3 * i);
-      slot.store(k, std::memory_order_relaxed);
-    }
+    const uint32_t* k = spans()[src[0] - src[1]];
     uint64_t bits; std::memcpy(&bits, src, 8); bits >>= 16;
-    uint64_t v = k >> 24 << 48;
-    for (int i = 0; i < 16; i++) v |= (k >> (3 * (bits >> (3 * i) & 7)) & 7) << (45 - 3 * ((i & 3) * 4 + (i >> 2)));
+    uint64_t v = uint64_t(clamp8(src[1] + int(k[0] & 1023) - 256)) << 56 | uint64_t(k[0] >> 10) << 48;
+    for (int i = 0; i < 16; i++) v |= uint64_t(k[1] >> (3 * (bits >> (3 * i) & 7)) & 7) << (45 - 3 * ((i & 3) * 4 + (i >> 2)));
     return v;
   }
 

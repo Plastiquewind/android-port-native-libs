@@ -70,6 +70,7 @@ Paths in the receipts are relative to this repository's root.
 python -m unittest tests.test_dxvk_query_pools tests.test_dxvk_query_wait tests.test_dxvk_pipeline_cache_prune
 python -m unittest tests.test_dxvk_elements tests.test_dxvk_scaled_spirv tests.test_dxvk_frame_rate
 python -m unittest tests.test_dxvk_panvk
+python -m unittest tests.test_etc2_shader_gpu      # on the phone in PORT_TEST_ANDROID
 ```
 
 They compile the production overlays on Windows (Visual Studio's clang) and cross-compile them for Android. The
