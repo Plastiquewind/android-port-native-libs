@@ -16,7 +16,7 @@ static int failures;
 
 static void tuning() {
   CHECK(DxvkPanvkTuning::parse(false, nullptr, "1").describe() == "nothing");   // any other driver, whatever is asked for
-  CHECK(DxvkPanvkTuning::parse(true, nullptr, nullptr).describe() == "marking, join, etc2, chunks, awake, wait, ram, blank, copies, swaps, clears, submits, areas, newer");
+  CHECK(DxvkPanvkTuning::parse(true, nullptr, nullptr).describe() == "marking, join, etc2, later, chunks, awake, wait, ram, blank, copies, swaps, clears, submits, areas, newer");
   CHECK(!DxvkPanvkTuning::parse(false, nullptr, nullptr).ram && !DxvkPanvkTuning::parse(true, "-ram", nullptr).ram);
   CHECK(DxvkPanvkTuning::parse(true, nullptr, "1").shadowBoxes);
   CHECK(!DxvkPanvkTuning::parse(true, nullptr, "0").shadowBoxes);
@@ -211,6 +211,16 @@ static void etc2() {
       for (uint32_t z = 0; z < 2; z++) for (uint32_t y = 0; y < h; y++)
         Etc2::image(&b[size_t(z * h + y) * w * size], &src[size_t(z * h + y) * pitch], w, 1, 1, pitch, 0, bc1);
       if (a != b) { CHECK(!"the pool's result differs"); break; }
+      // In the background: several at once, finished in another order, their source gone right after the start.
+      std::vector<uint8_t> out[6]; std::shared_ptr<Etc2Pool::Job> jobs[6];
+      for (int i = 0; i < 6; i++) {
+        std::vector<uint8_t> gone = src; out[i].assign(a.size(), uint8_t(0));
+        jobs[i] = Etc2Pool::start(out[i].data(), gone.data(), w, h, 2, pitch, size_t(pitch) * h, bc1);
+        std::fill(gone.begin(), gone.end(), uint8_t(0));
+      }
+      bool same = true;
+      for (int i : { 3, 0, 5, 1, 4, 2 }) { if (jobs[i]) Etc2Pool::finish(*jobs[i]); same &= out[i] == b; }
+      if (!same) { CHECK(!"a conversion in the background differs"); break; }
     }
   }
 }

@@ -245,10 +245,16 @@ def etc2_textures(replace, dxvk, d3d9):
         pitch, pitch * srcTexLevelExtentBlockCount.height);
 """
     replace(device, before, """      const VkFormat stored = pDestTexture->GetFormatMapping().FormatColor;
-      if (stored == VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK || stored == VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK)
-        Etc2Pool::convert(slice.mapPtr, srcData, extentBlockCount.width, extentBlockCount.height, extentBlockCount.depth,
-          pitch, pitch * srcTexLevelExtentBlockCount.height, stored == VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK);
-      else
+      if (stored == VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK || stored == VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK) {
+        if (!m_panvk.later) {
+          Etc2Pool::convert(slice.mapPtr, srcData, extentBlockCount.width, extentBlockCount.height, extentBlockCount.depth,
+            pitch, pitch * srcTexLevelExtentBlockCount.height, stored == VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK);
+        } else if (auto job = Etc2Pool::start(slice.mapPtr, srcData, extentBlockCount.width, extentBlockCount.height, extentBlockCount.depth,
+            pitch, pitch * srcTexLevelExtentBlockCount.height, stored == VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK)) {
+          // Before the copy below, and the slice keeps the memory that is written.
+          EmitCs([cJob = std::move(job), cSlice = slice.slice] (DxvkContext*) { Etc2Pool::finish(*cJob); });
+        }
+      } else
 """ + "".join("  " + line for line in before.splitlines(True)))
 
 
