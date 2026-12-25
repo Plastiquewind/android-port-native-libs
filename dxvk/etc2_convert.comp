@@ -6,11 +6,8 @@
 #ifndef BC1      // DXT1 or DXT4/5: two shaders, so that each has only its own values in registers
 #define BC1 true
 #endif
-#ifndef SLOT
-#define SLOT 0
-#endif
 layout(local_size_x = 64) in;
-layout(binding = SLOT, std430) buffer Blocks { uint data[]; };   // no more than the blocks to convert
+layout(binding = 0, std430) buffer Blocks { uint data[]; };   // no more than the blocks to convert
 
 #include "etc2_alpha.glsl"
 

@@ -16,12 +16,12 @@ static int failures;
 
 static void tuning() {
   CHECK(DxvkPanvkTuning::parse(false, nullptr, "1").describe() == "nothing");   // any other driver, whatever is asked for
-  CHECK(DxvkPanvkTuning::parse(true, nullptr, nullptr).describe() == "marking, join, etc2, later, gpu, chunks, awake, wait, ram, blank, copies, swaps, clears, submits, areas, newer");
+  CHECK(DxvkPanvkTuning::parse(true, nullptr, nullptr).describe() == "marking, join, etc2, later, gpu, uploads, chunks, awake, wait, ram, blank, copies, swaps, clears, submits, areas, newer");
   CHECK(!DxvkPanvkTuning::parse(false, nullptr, nullptr).ram && !DxvkPanvkTuning::parse(true, "-ram", nullptr).ram);
   CHECK(DxvkPanvkTuning::parse(true, nullptr, "1").shadowBoxes);
   CHECK(!DxvkPanvkTuning::parse(true, nullptr, "0").shadowBoxes);
   CHECK(!DxvkPanvkTuning::parse(true, "0", "1").active && DxvkPanvkTuning::parse(true, "0", "1").describe() == "nothing");
-  CHECK(DxvkPanvkTuning::parse(true, "-etc2,-awake", nullptr).describe() == "marking, join, chunks, wait, ram, blank, copies, swaps, clears, submits, areas, newer");
+  CHECK(DxvkPanvkTuning::parse(true, "-etc2,-awake", nullptr).describe() == "marking, join, uploads, chunks, wait, ram, blank, copies, swaps, clears, submits, areas, newer");
   CHECK(!DxvkPanvkTuning::parse(true, "-marking", nullptr).join);
   CHECK(DxvkPanvkTuning::parse(true, "-joined", nullptr).join);
 }

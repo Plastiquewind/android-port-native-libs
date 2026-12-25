@@ -12,6 +12,9 @@ FILES = {   # overlay file: its place in the DXVK source
     "etc2_pool.h": "src/util/etc2_pool.h",
     "panvk_device.inc": "src/d3d9/d3d9_panvk.inc",
     "panvk_etc2.inc": "src/d3d9/d3d9_panvk_etc2.inc",
+    "panvk_etc2_pipelines.h": "src/dxvk/dxvk_panvk_etc2.h",
+    "panvk_uploads.inc": "src/dxvk/dxvk_panvk_uploads.inc",
+    "panvk_uploads_d3d9.inc": "src/d3d9/d3d9_panvk_uploads.inc",
     "copy_gate.h": "src/util/copy_gate.h",
     "panvk_copies.inc": "src/d3d9/d3d9_panvk_copies.inc",
     "panvk_swap.inc": "src/dxvk/dxvk_panvk_swap.inc",
@@ -245,19 +248,21 @@ def etc2_textures(replace, dxvk, d3d9):
         slice.mapPtr, srcData, extentBlockCount, formatInfo->elementSize,
         pitch, pitch * srcTexLevelExtentBlockCount.height);
 """
-    replace(device, before, """      const VkFormat stored = pDestTexture->GetFormatMapping().FormatColor;
+    replace(device, before, """      PanvkUpload upload;
+      const VkFormat stored = pDestTexture->GetFormatMapping().FormatColor;
       if (stored == VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK || stored == VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK) {
         const uint32_t blocks = extentBlockCount.width * extentBlockCount.height * extentBlockCount.depth;
         if (Etc2FitsGpu(blocks)) {
           util::packImageData(slice.mapPtr, srcData, extentBlockCount, formatInfo->elementSize, pitch, pitch * srcTexLevelExtentBlockCount.height);
-          Etc2OnGpu(slice.slice, blocks, stored == VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK);
+          upload.data.convert = m_etc2Pipelines.get();
+          upload.data.dxt1    = stored == VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK;
+          upload.data.groups  = (blocks + 63u) / 64u;
         } else if (!m_panvk.later) {
           Etc2Pool::convert(slice.mapPtr, srcData, extentBlockCount.width, extentBlockCount.height, extentBlockCount.depth,
             pitch, pitch * srcTexLevelExtentBlockCount.height, stored == VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK);
-        } else if (auto job = Etc2Pool::start(slice.mapPtr, srcData, extentBlockCount.width, extentBlockCount.height, extentBlockCount.depth,
-            pitch, pitch * srcTexLevelExtentBlockCount.height, stored == VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK)) {
-          // Before the copy below, and the slice keeps the memory that is written.
-          EmitCs([cJob = std::move(job), cSlice = slice.slice] (DxvkContext*) { Etc2Pool::finish(*cJob); });
+        } else {   // the copy waits for it, and the slice keeps the memory that is written
+          upload.job = Etc2Pool::start(slice.mapPtr, srcData, extentBlockCount.width, extentBlockCount.height, extentBlockCount.depth,
+            pitch, pitch * srcTexLevelExtentBlockCount.height, stored == VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK);
         }
       } else
 """ + "".join("  " + line for line in before.splitlines(True)))
@@ -272,18 +277,87 @@ def etc2_on_gpu(replace, write, root, d3d9):
     source = source.replace(table, (root / "dxvk/etc2_alpha.glsl").read_text(encoding="utf-8"))
     names = {"d3d9_etc2_dxt1": "true", "d3d9_etc2_dxt5": "false"}
     for name, bc1 in names.items():
-        # The slot is DXVK's last one, which no D3D9 resource uses.
         write(d3d9 / f"shaders/{name}.comp",
-              source.replace(first, f"{first}#define BC1 {bc1}\n#define SLOT 1215\n", 1).encode())
+              source.replace(first, f"{first}#define BC1 {bc1}\n", 1).encode())
     before = "  'shaders/d3d9_convert_yv12.comp'\n"
     replace(d3d9 / "meson.build", before, before.rstrip("\n") + "".join(f",\n  'shaders/{name}.comp'" for name in names) + "\n")
     header, device = d3d9 / "d3d9_device.h", d3d9 / "d3d9_device.cpp"
     replace(header, "    void PanvkFrame();\n", "    void PanvkFrame();\n\n    // PanVK, see d3d9_panvk_etc2.inc\n    void Etc2Shaders();\n"
-            "    bool Etc2FitsGpu(uint32_t blocks) const;\n    void Etc2OnGpu(const DxvkBufferSlice& slice, uint32_t blocks, bool bc1);\n    Rc<DxvkShader> m_etc2Shader[2];\n")
+            "    bool Etc2FitsGpu(uint32_t blocks) const;\n    std::unique_ptr<DxvkEtc2Pipelines> m_etc2Pipelines;\n")
     replace(device, "#include \"d3d9_annotation.h\"\n", "#include \"d3d9_annotation.h\"\n#include <d3d9_etc2_dxt1.h>\n#include <d3d9_etc2_dxt5.h>\n")
     replace(device, "#include \"d3d9_panvk.inc\"\n", "#include \"d3d9_panvk.inc\"\n#include \"d3d9_panvk_etc2.inc\"\n")
     before = "    m_converter        = new D3D9FormatHelper(m_dxvkDevice);\n"
     replace(device, before, before + "    Etc2Shaders();\n")
+
+
+def uploads(replace, dxvk, d3d9):
+    """Texture uploads that follow each other share their barriers (dxvk/panvk_uploads.inc, panvk_uploads_d3d9.inc)."""
+    context = dxvk / "dxvk_context.h"
+    replace(context, "  class DxvkContext : public RcObject {\n", """  class DxvkEtc2Pipelines;
+
+  struct DxvkUpload {   // packed data in a buffer that goes to a part of an image
+    Rc<DxvkImage>             image;
+    VkImageSubresourceLayers  layers = { };
+    VkOffset3D                offset = { };
+    VkExtent3D                extent = { };
+    Rc<DxvkBuffer>            buffer;
+    VkDeviceSize              bufferOffset = 0;
+    VkDeviceSize              bufferLength = 0;
+    const DxvkEtc2Pipelines*  convert = nullptr;   // the GPU converts the data first
+    bool                      dxt1 = false;
+    uint32_t                  groups = 0;
+  };
+
+  class DxvkContext : public RcObject {
+""")
+    before = "    void copyImage(\n"
+    replace(context, before, "    void uploadImages(const DxvkUpload* uploads, size_t count);   // PanVK, with the two below\n"
+            "    void convertUpload(const DxvkUpload& upload);\n"
+            "    void copyUploads(const DxvkUpload* uploads, size_t count);\n\n" + before)
+    before = "  void DxvkContext::copyImage(\n"
+    replace(dxvk / "dxvk_context.cpp", before, "#include \"dxvk_panvk_uploads.inc\"\n\n\n" + before)
+    replace(dxvk / "dxvk_context.cpp", "#include \"dxvk_context.h\"\n", "#include \"dxvk_context.h\"\n#include \"dxvk_panvk_etc2.h\"\n")
+    before = "    void cmdPipelineBarrier(\n"
+    replace(dxvk / "dxvk_cmdlist.h", before, "    VkCommandBuffer useInitBuffer() {   // for dxvk_panvk_uploads.inc\n"
+            "      m_cmd.usedFlags.set(DxvkCmdBuffer::InitBuffer);\n      return m_cmd.initBuffer;\n    }\n\n\n" + before)
+
+    header, device = d3d9 / "d3d9_device.h", d3d9 / "d3d9_device.cpp"
+    replace(header, "  class D3D9DeviceEx final : public ComObjectClamp<IDirect3DDevice9Ex> {\n", """  struct PanvkUpload {   // see d3d9_panvk_uploads.inc
+    DxvkUpload                     data;
+    std::shared_ptr<Etc2Pool::Job> job;   // a conversion that has to end first
+  };
+
+  class D3D9DeviceEx final : public ComObjectClamp<IDirect3DDevice9Ex> {
+""")
+    replace(header, "#include \"d3d9_include.h\"\n", "#include \"d3d9_include.h\"\n#include \"../dxvk/dxvk_panvk_etc2.h\"\n#include \"../util/etc2_pool.h\"\n")
+    replace(header, "    void PanvkFrame();\n", "    void PanvkFrame();\n\n    // PanVK, see d3d9_panvk_uploads.inc\n"
+            "    void HoldUpload(PanvkUpload&& upload);\n    void EmitUploads();\n    std::vector<PanvkUpload> m_uploads;\n")
+    # Every command goes through these two.
+    before = "      if (unlikely(!m_csChunk->push(command))) {\n"
+    replace(header, before, "      if (unlikely(!m_uploads.empty()))\n        EmitUploads();\n\n" + before)
+    before = "      if (likely(!m_csChunk->empty())) {\n"
+    replace(header, before, "      if (unlikely(!m_uploads.empty()))\n        EmitUploads();\n\n" + before)
+    replace(device, "#include \"d3d9_panvk_etc2.inc\"\n", "#include \"d3d9_panvk_etc2.inc\"\n#include \"d3d9_panvk_uploads.inc\"\n")
+    before = "    payload.sequenceNumber = GetCurrentSequenceNumber();\n"
+    replace(device, before, "    EmitUploads();   // may go to a chunk of their own\n" + before)
+
+    before = "      VkFormat packedDSFormat = GetPackedDepthStencilFormat(pDestTexture->Desc()->Format);\n"
+    replace(device, before, """      if (m_panvk.active && dstLayers.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) {
+        upload.data.image        = image;
+        upload.data.layers       = dstLayers;
+        upload.data.offset       = alignedDestOffset;
+        upload.data.extent       = alignedExtent;
+        upload.data.buffer       = slice.slice.buffer();
+        upload.data.bufferOffset = slice.slice.offset();
+        upload.data.bufferLength = slice.slice.length();
+        HoldUpload(std::move(upload));
+        TrackTextureMappingBufferSequenceNumber(pSrcTexture, SrcSubresource);
+        UnmapTextures();
+        ConsiderFlush(GpuFlushType::ImplicitWeakHint);
+        return;
+      }
+
+""" + before)
 
 
 def ordinary_memory(replace, d3d9):
@@ -560,6 +634,7 @@ def apply(work, root, replace, write):
     whole_passes(replace, dxvk, d3d9)
     etc2_textures(replace, dxvk, d3d9)
     etc2_on_gpu(replace, write, root, d3d9)
+    uploads(replace, dxvk, d3d9)
     ordinary_memory(replace, d3d9)
     unread_copies(replace, d3d9)
     clears_and_submits(replace, d3d9)
