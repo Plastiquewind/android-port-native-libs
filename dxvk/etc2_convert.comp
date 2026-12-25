@@ -1,0 +1,313 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+/* DXT blocks to ETC2 blocks in place: DXT1 to RGB8A1, DXT4/5 to RGBA8. The same steps as etc2_convert.h, which
+ * explains them, and the same result bit for bit (tests/test_etc2_shader_gpu.py). */
+#ifndef BC1      // DXT1 or DXT4/5: two shaders, so that each has only its own values in registers
+#define BC1 true
+#endif
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) buffer Blocks { uint data[]; };   // no more than the blocks to convert
+
+#include "etc2_alpha.glsl"
+
+// The colour half counts in floats, which Mali GPUs multiply much faster than integers. All values are whole numbers below
+// 2^24, so nothing is rounded.
+// No arrays: PanVK keeps them in slow memory. A table of 8 is two vectors for the search and packed bytes for the choice.
+const vec4 mod0a = vec4(2, 5, 9, 13), mod0b = vec4(18, 24, 33, 47);
+const vec4 mod1a = vec4(8, 17, 29, 42), mod1b = vec4(60, 80, 106, 183);
+const vec4 dista = vec4(3, 6, 11, 16), distb = vec4(23, 32, 41, 64);
+float pick8(uint a, uint b, int t) { return float((t < 4 ? a : b) >> (8 * (t & 3)) & 255u); }
+float mod0(int t) { return pick8(0x0d090502u, 0x2f211812u, t); }
+float mod1(int t) { return pick8(0x2a1d1108u, 0xb76a503cu, t); }
+float dist(int t) { return pick8(0x100b0603u, 0x40292017u, t); }
+
+vec3 c0, c1, c2, c3;   // the block's colours, and the pixels of each
+uvec4 where;
+uint bits;
+bool punch;
+vec4 all;               // how many pixels have each colour
+
+vec3 mixed(vec4 n) { return n.x * c0 + n.y * c1 + n.z * c2 + n.w * c3; }
+float add4(vec4 v) { return v.x + v.y + v.z + v.w; }
+uint pixels(bvec4 which) { return (which.x ? where.x : 0u) | (which.y ? where.y : 0u) | (which.z ? where.z : 0u) | (which.w ? where.w : 0u); }
+bvec4 both(bvec4 a, bvec4 b) { return bvec4(a.x && b.x, a.y && b.y, a.z && b.z, a.w && b.w); }
+float total3(vec3 v) { return v.x + v.y + v.z; }
+float square(vec3 v) { return dot(v, v); }
+vec3 exp5(vec3 v) { return v * 8.0 + floor(v * 0.25); }
+vec3 exp676(vec3 v) { return v * vec3(4, 2, 4) + floor(v * vec3(1.0 / 16.0, 1.0 / 64.0, 1.0 / 16.0)); }
+// Exact for the sizes here: the quotient is below 32 and its fraction is 0 or at least 1/4080.
+vec3 divide(vec3 a, float b) { return floor(a / b + 0.0001); }
+uint swapped(uint v) { v = (v & 0x00ff00ffu) << 8 | (v >> 8 & 0x00ff00ffu); return v << 16 | v >> 16; }
+
+uint overflowing(uint hi, int base, int delta) {   // positions within the upper half
+  return (hi >> base & 3u) + (hi >> delta & 3u) >= 4u ? hi | 7u << (base + 2) : hi | 1u << (delta + 2);
+}
+
+uint plane(uint v) {
+  v &= 0x55555555u; v = (v | v >> 1) & 0x33333333u; v = (v | v >> 2) & 0x0f0f0f0fu; v = (v | v >> 4) & 0x00ff00ffu; v = (v | v >> 8) & 0xffffu;
+  uint t = (v ^ v >> 3) & 0x0a0au; v ^= t ^ t << 3;
+  t = (v ^ v >> 6) & 0x00ccu; return v ^ t ^ t << 6;
+}
+
+vec4 counts(uint mask) {   // of the pixels in the mask; one count follows from the others
+  const vec3 n = vec3(bitCount(where.yzw & mask));
+  return vec4(float(bitCount(mask & 0x55555555u)) - n.x - n.y - n.z, n);
+}
+
+void attempt(float t, float m0, float m1, vec4 n, vec4 proj, inout vec2 best) {
+  const float e = dot(n, min(m0 * (3.0 * m0 - proj), m1 * (3.0 * m1 - proj)));
+  if (e < best.x) best = vec2(e, t);
+}
+
+// The error in x, the distance in y. One table after the other keeps the fewest values in registers: what does not fit
+// goes through memory, which took most of the time.
+vec2 search(vec4 m0a, vec4 m0b, vec4 m1a, vec4 m1b, vec4 n, vec4 proj) {
+  vec2 best = vec2(1e9, 0.0);
+  attempt(0.0, m0a.x, m1a.x, n, proj, best); attempt(1.0, m0a.y, m1a.y, n, proj, best);
+  attempt(2.0, m0a.z, m1a.z, n, proj, best); attempt(3.0, m0a.w, m1a.w, n, proj, best);
+  attempt(4.0, m0b.x, m1b.x, n, proj, best); attempt(5.0, m0b.y, m1b.y, n, proj, best);
+  attempt(6.0, m0b.z, m1b.z, n, proj, best); attempt(7.0, m0b.w, m1b.w, n, proj, best);
+  return best;
+}
+
+// T mode with the first group as the single colour, H mode, T mode with the second group as the single colour
+void pair(bool isT, bool singleSecond, bvec4 first, vec4 n, inout float bestErr, inout uvec2 best, inout bool found) {
+  const vec4 n0 = mix(vec4(0), n, first), n1 = n - n0;
+  const float count0 = add4(n0), count1 = 16.0 - count0;
+  if (count0 == 0.0 || count1 == 0.0) return;
+  const vec3 q0 = divide(mixed(n0) * 15.0 + count0 * 127.0, count0 * 255.0), q1 = divide(mixed(n1) * 15.0 + count1 * 127.0, count1 * 255.0);
+  const vec3 x0 = c0 - (first.x ? q0 : q1) * 17.0, x1 = c1 - (first.y ? q0 : q1) * 17.0, x2 = c2 - (first.z ? q0 : q1) * 17.0, x3 = c3 - (first.w ? q0 : q1) * 17.0;
+  const vec4 sum = vec4(total3(x0), total3(x1), total3(x2), total3(x3));
+  const bvec4 moved = singleSecond ? first : not(first);   // T mode: the colours of the group that has a distance
+  const vec4 used = isT ? mix(vec4(0), n, moved) : n;
+  const vec4 none = vec4(0);
+  const vec2 r = search(isT ? none : dista, isT ? none : distb, dista, distb, used, 2.0 * abs(sum));
+  const float err = n.x * square(x0) + n.y * square(x1) + n.z * square(x2) + n.w * square(x3) + r.x;
+  if (err >= bestErr) return;
+  const int d = int(r.y);
+  const vec3 places = vec3(256, 16, 1);
+  const float v0 = dot(q0, places), v1 = dot(q1, places);
+  if (!isT && v0 == v1 && (d & 1) == 0) return;
+  bestErr = err;
+  found = true;
+  uint l, m, hi;
+  const bvec4 below = lessThan(sum, vec4(0));
+  if (isT) {
+    const bvec4 far = both(moved, greaterThan(2.0 * abs(sum), vec4(3.0 * dist(d))));
+    l = pixels(far);
+    m = pixels(both(far, below)) | pixels(both(moved, not(far)));
+    const uvec3 a = uvec3(singleSecond ? q1 : q0), b = uvec3(singleSecond ? q0 : q1);
+    hi = (a.x >> 2) << 27 | (a.x & 3u) << 24 | a.y << 20 | a.z << 16 | b.x << 12 | b.y << 8 | b.z << 4 | uint(d >> 1) << 2 | 2u | uint(d & 1);
+    hi = overflowing(hi, 27, 24);
+  } else {
+    const bool swap = (v0 >= v1) != ((d & 1) != 0);
+    l = pixels(below);
+    m = pixels(swap ? first : not(first));
+    const uvec3 a = uvec3(swap ? q1 : q0), b = uvec3(swap ? q0 : q1);
+    hi = a.x << 27 | (a.y >> 1) << 24 | (a.y & 1u) << 20 | (a.z >> 3) << 19 | (a.z & 7u) << 15
+      | b.x << 11 | b.y << 7 | b.z << 3 | uint(d >> 2) << 2 | 2u | uint(d >> 1 & 1);
+    if ((hi >> 26 & 1u) != 0u) hi |= 1u << 31;
+    hi = overflowing(hi, 19, 16);
+  }
+  best = uvec2(hi, plane(l) | plane(m) << 16);
+}
+
+// The error of one half around its base colour, and its table.
+vec2 oneHalf(vec4 n, vec3 base) {
+  const vec3 x0 = c0 - base, x1 = c1 - base, x2 = c2 - base, x3 = c3 - base;
+  const float err = dot(n, vec4(square(x0), square(x1), square(x2), square(x3)));
+  const vec4 proj = 2.0 * abs(vec4(total3(x0), total3(x1), total3(x2), total3(x3)));
+  const vec2 r = punch ? search(vec4(0), vec4(0), mod1a, mod1b, n, proj) : search(mod0a, mod0b, mod1a, mod1b, n, proj);
+  return vec2(r.x + err, r.y);
+}
+
+// One way to split the block into halves.
+void halves(uint mask, uint flip, inout float bestErr, inout uint coded) {
+  vec4 n0 = counts(mask), n1 = all - n0;
+  if (punch) { n0.w = 0.0; n1.w = 0.0; }
+  const float t0 = add4(n0), t1 = add4(n1);
+  vec3 b0 = t0 != 0.0 ? divide(mixed(n0) * 31.0 + t0 * 127.0, t0 * 255.0) : vec3(0);
+  vec3 b1 = t1 != 0.0 ? divide(mixed(n1) * 31.0 + t1 * 127.0, t1 * 255.0) : b0;
+  if (t0 == 0.0) b0 = b1;
+  const vec3 e = b1 - b0;   // what does not fit in the difference is spread over both halves
+  const bvec3 more = greaterThan(e, vec3(3)), less = lessThan(e, vec3(-4));
+  b0 += mix(vec3(0), floor((e - 3.0) * 0.5), more) - mix(vec3(0), floor((-4.0 - e) * 0.5), less);
+  b1 = mix(mix(b1, b0 + 3.0, more), b0 - 4.0, less);
+  const vec2 r0 = oneHalf(n0, exp5(b0)), r1 = oneHalf(n1, exp5(b1));
+  const float err = r0.x + r1.x;
+  if (err >= bestErr) return;
+  bestErr = err;
+  const uvec3 f = uvec3(b0), g = uvec3(ivec3(b1 - b0)) & 7u;
+  coded = f.x << 27 | g.x << 24 | f.y << 19 | g.y << 16 | f.z << 11 | g.z << 8 | uint(r0.y) << 5 | uint(r1.y) << 2 | flip;
+}
+
+float planarRow(vec3 start, vec3 H, uint row) {
+  float err = 0.0;
+  for (int x = 0; x < 4; x++) {
+    const uint k = row >> (2 * x) & 3u;
+    const vec3 v = (k < 2u ? (k == 0u ? c0 : c1) : (k == 2u ? c2 : c3)) - clamp(floor((start + float(x) * H) * 0.25), 0.0, 255.0);
+    err += square(v);
+  }
+  return err;
+}
+
+vec3 exp565(vec3 v) { return v * vec3(8, 4, 8) + floor(v * vec3(0.25, 1.0 / 16.0, 0.25)); }
+vec3 planarEnd(vec3 v) { return floor((clamp(floor((v + 40.0) / 80.0 + 0.0001), 0.0, 255.0) * vec3(63, 127, 63) + 127.0) / 255.0 + 0.0001); }
+
+uvec2 color(uint ends, uint indices, bool isBc1) {
+  bits = indices;
+  const uint a = ends & 0xffffu, d = ends >> 16;
+  const vec3 a5 = vec3(a >> 11, a >> 5 & 63u, a & 31u), d5 = vec3(d >> 11, d >> 5 & 63u, d & 31u);
+  c0 = exp565(a5);
+  c1 = exp565(d5);
+  const bool four = !isBc1 || a > d;
+  c2 = four ? floor((2.0 * c0 + c1 + 1.0) / 3.0 + 0.01) : floor((c0 + c1 + 1.0) * 0.5);
+  c3 = four ? floor((c0 + 2.0 * c1 + 1.0) / 3.0 + 0.01) : vec3(0);
+  const uint lo = bits & 0x55555555u, up = bits >> 1 & 0x55555555u;
+  where = uvec4(~(lo | up) & 0x55555555u, lo & ~up, up & ~lo, lo & up);
+  punch = !four && where.w != 0u;
+  all = counts(~0u);
+
+  float bestErr = 1e9;
+  uint coded = 0u;   // the first word of the best split, which is all that is kept of it
+  halves(0x0f0f0f0fu, 0u, bestErr, coded);
+  halves(0xffffu, 1u, bestErr, coded);
+
+  if (!punch && bestErr > 64.0) {
+    const vec4 col0 = counts(0x03030303u), col1 = counts(0x0c0c0c0cu), col2 = counts(0x30303030u), col3 = all - col0 - col1 - col2;
+    const vec4 gx = 3.0 * (col3 - col0) + col2 - col1;
+    const vec4 row0 = counts(0xffu), row1 = counts(0xff00u), row2 = counts(0xff0000u), row3 = all - row0 - row1 - row2;
+    const vec4 gy = 3.0 * (row3 - row0) + row2 - row1;
+    const vec3 sum = mixed(all);
+    const vec3 x = mixed(gx);
+    const vec3 y = mixed(gy);
+    const vec3 z = 5.0 * sum - 3.0 * (x + y);
+    const vec3 o = planarEnd(z);
+    const vec3 h = planarEnd(z + 8.0 * x);
+    const vec3 w = planarEnd(z + 8.0 * y);
+    const vec3 O = exp676(o), H = exp676(h) - O, W = exp676(w) - O;
+    const vec3 start = 4.0 * O + 2.0;
+    const float err = planarRow(start, H, bits) + planarRow(start + W, H, bits >> 8) + planarRow(start + 2.0 * W, H, bits >> 16)
+      + planarRow(start + 3.0 * W, H, bits >> 24);
+    bool planar = false;
+    uvec2 best = uvec2(0);
+    if (err < bestErr) {
+      bestErr = err;
+      planar = true;
+      const uvec3 p = uvec3(o), q = uvec3(h), r = uvec3(w);
+      uint hi = p.x << 25 | (p.y >> 6) << 24 | (p.y & 63u) << 17 | (p.z >> 5) << 16 | (p.z >> 3 & 3u) << 11 | (p.z & 7u) << 7
+        | (q.x >> 1) << 2 | 2u | (q.x & 1u);
+      if ((hi >> 26 & 1u) != 0u) hi |= 1u << 31;
+      if ((hi >> 18 & 1u) != 0u) hi |= 1u << 23;
+      best = uvec2(overflowing(hi, 11, 8), q.y << 25 | q.z << 19 | r.x << 13 | r.y << 6 | r.z);
+    }
+    if (bestErr > 256.0) {
+      bool found = false;
+      pair(true, false, bvec4(true, false, false, false), all, bestErr, best, found);
+      pair(false, false, bvec4(true, false, true, false), all, bestErr, best, found);
+      pair(true, true, bvec4(true, false, true, true), all, bestErr, best, found);
+      if (found) return best;
+    }
+    if (planar) return best;
+  }
+
+  const uint mask = (coded & 1u) != 0u ? 0xffffu : 0x0f0f0f0fu;
+  const uvec3 b0 = uvec3(coded >> 27, coded >> 19 & 31u, coded >> 11 & 31u);
+  const ivec3 apart = ivec3(bitfieldExtract(int(coded), 24, 3), bitfieldExtract(int(coded), 16, 3), bitfieldExtract(int(coded), 8, 3));
+  const vec3 e0 = exp5(vec3(b0)), e1 = exp5(vec3(ivec3(b0) + apart));
+  const vec4 light = vec4(total3(c0), total3(c1), total3(c2), total3(c3)), side0 = light - total3(e0), side1 = light - total3(e1);
+  const ivec2 table = ivec2(coded >> 5 & 7u, coded >> 2 & 7u);
+  const vec2 limit = 3.0 * (punch ? vec2(mod1(table.x), mod1(table.y)) : vec2(mod0(table.x) + mod1(table.x), mod0(table.y) + mod1(table.y)));
+  const bvec4 opaque = bvec4(true, true, true, !punch);
+  const bvec4 far0 = both(opaque, greaterThan(2.0 * abs(side0), vec4(limit.x))), far1 = both(opaque, greaterThan(2.0 * abs(side1), vec4(limit.y)));
+  const bvec4 low0 = both(punch ? far0 : opaque, lessThan(side0, vec4(0))), low1 = both(punch ? far1 : opaque, lessThan(side1, vec4(0)));
+  const uint l = pixels(far0) & mask | pixels(far1) & ~mask;
+  const uint m = pixels(low0) & mask | pixels(low1) & ~mask | (punch ? where.w : 0u);
+  return uvec2(coded | (punch ? 0u : 2u), plane(l) | plane(m) << 16);
+}
+
+// The 16 tables, 4 bits a value: the distances below the base, then those above it.
+uint eac(int t) {
+  const uvec4 v = t < 8 ? (t < 4 ? uvec4(0xe852f963u, 0xc962da73u, 0xc741d852u, 0xc531d642u)
+                                 : uvec4(0xb752c863u, 0xa862b973u, 0xa763b874u, 0xa742b853u))
+                        : (t < 12 ? uvec4(0x9751a862u, 0x9741a852u, 0x9731a842u, 0x9641a752u)
+                                  : uvec4(0x9632a743u, 0x9210a321u, 0x87539864u, 0x86429753u));
+  return v[t & 3];
+}
+
+// index i of a DXT alpha block, 3 bits each from bit 16 on
+uint alphaIndex(uvec2 s, int i) {
+  const int at = 16 + 3 * i;
+  if (at >= 32) return s.y >> (at - 32) & 7u;
+  return (s.x >> at | (at > 29 ? s.y << (32 - at) : 0u)) & 7u;
+}
+
+int sum4(ivec4 v) { return v.x + v.y + v.z + v.w; }
+
+uvec2 alpha(uvec2 s) {
+  const int a0 = int(s.x & 255u), a1 = int(s.x >> 8 & 255u);
+  uint head, picks;
+  if (a0 > a1) {
+    const uvec2 k = spans[a0 - a1];
+    head = uint(clamp(a1 + int(k.x & 1023u) - 256, 0, 255)) << 24 | (k.x >> 10) << 16;
+    picks = k.y;
+  } else {
+    // indices 0 to 3 and 4 to 7: their values and how often they occur
+    const ivec4 a = ivec4(a0, a1, (4 * a0 + a1 + 2) / 5, (3 * a0 + 2 * a1 + 2) / 5), b = ivec4((2 * a0 + 3 * a1 + 2) / 5, (a0 + 4 * a1 + 2) / 5, 0, 255);
+    ivec4 na = ivec4(0), nb = ivec4(0);
+    for (int i = 0; i < 16; i++) {
+      const uint k = alphaIndex(s, i);
+      na += ivec4(equal(uvec4(k), uvec4(0, 1, 2, 3))); nb += ivec4(equal(uvec4(k), uvec4(4, 5, 6, 7)));
+    }
+    const ivec4 la = mix(a, ivec4(255), equal(na, ivec4(0))), lb = mix(b, ivec4(255), equal(nb, ivec4(0)));
+    const ivec4 ha = mix(a, ivec4(0), equal(na, ivec4(0))), hb = mix(b, ivec4(0), equal(nb, ivec4(0)));
+    const ivec4 l4 = min(la, lb), h4 = max(ha, hb);
+    const int lo = min(min(l4.x, l4.y), min(l4.z, l4.w)), hi = max(max(h4.x, h4.y), max(h4.z, h4.w));
+    int bestErr = 0x7fffffff, base = lo, mult = 1, table = 13;
+    picks = 0x924924u;   // 4 for each
+    if (lo != hi) {
+      for (int u = 0; u < 32 && bestErr != 0; u++) {   // each table with two multipliers
+        const int t = u >> 1; const uint row = eac(t);
+        const int below = int(row >> 12 & 15u), above = int(row >> 28), span = above + below;
+        const int m = max(1, (hi - lo + span / 2) / span) + (u & 1);
+        if (m > 15) continue;
+        const int mid = clamp((lo + below * m + hi - above * m + 1) / 2, 0, 255);
+        ivec4 ea = ivec4(0x7fffffff), eb = ea; uvec4 pa = uvec4(0), pb = uvec4(0);
+        for (int j = 0; j < 8; j++) {
+          const int d = int(row >> (4 * j) & 15u), v = clamp(mid + (j < 4 ? -d : d) * m, 0, 255);
+          ivec4 x = a - v, y = b - v; x *= x; y *= y;
+          pa = mix(pa, uvec4(j), lessThan(x, ea)); pb = mix(pb, uvec4(j), lessThan(y, eb));
+          ea = min(ea, x); eb = min(eb, y);
+        }
+        const int err = sum4(ea * na) + sum4(eb * nb);
+        if (err < bestErr) {
+          bestErr = err; base = mid; mult = m; table = t;
+          picks = pa.x | pa.y << 3 | pa.z << 6 | pa.w << 9 | pb.x << 12 | pb.y << 15 | pb.z << 18 | pb.w << 21;
+        }
+      }
+    }
+    head = uint(base) << 24 | uint(mult) << 20 | uint(table) << 16;
+  }
+  uvec2 v = uvec2(head, 0u);
+  for (int i = 0; i < 16; i++) {
+    const uint p = picks >> (3u * alphaIndex(s, i)) & 7u;
+    const int at = 45 - 3 * ((i & 3) * 4 + (i >> 2));
+    if (at >= 32) v.x |= p << (at - 32);
+    else { v.y |= p << at; if (at > 29) v.x |= p >> (32 - at); }
+  }
+  return v;
+}
+
+void main() {
+  // Groups are counted in z: on PanVK (Mali-G78) that ran seven times as fast as x or y, as if those stay on one core.
+  const uint i = 64u * gl_WorkGroupID.z + gl_LocalInvocationIndex;
+  if (i >= uint(data.length()) / (BC1 ? 2u : 4u)) return;
+  if (BC1) {
+    const uvec2 v = color(data[2u * i], data[2u * i + 1u], true);
+    data[2u * i] = swapped(v.x); data[2u * i + 1u] = swapped(v.y);
+  } else {
+    const uvec2 a = alpha(uvec2(data[4u * i], data[4u * i + 1u])), v = color(data[4u * i + 2u], data[4u * i + 3u], false);
+    data[4u * i] = swapped(a.x); data[4u * i + 1u] = swapped(a.y); data[4u * i + 2u] = swapped(v.x); data[4u * i + 3u] = swapped(v.y);
+  }
+}

@@ -1,0 +1,15 @@
+{
+ "schema": 1,
+ "kind": "panvk-driver",
+ "comment": "Mesa's PanVK for Arm Mali GPUs on Android's stock kernel driver, as its author publishes it: a finished library, not built here, because part of its patches is not public. tools/fetch_panvk.py downloads it for ports that ship it.",
+ "name": "PanVK faux123 universal",
+ "version": "2.0.0",
+ "author": "faux123",
+ "url": "https://github.com/faux123/panvk-faux123-driver-ace/releases/download/v2.0.0/panvk_faux123_universal_v2.0.0.adpkg.zip",
+ "sha256": "8f22191c20683d75e83bcd975a9263e1d24467a8ae8cc29df7d6b946ef425f1b",
+ "library": "libvulkan_panfrost.so",
+ "library_sha256": "31fdc15e5a8becd21e813bcd363eec4fcb50efc7f9df957149b696e72a6b15ba",
+ "packaged_as": "libport_panvk.so",
+ "license": "MIT",
+ "license_file": "reference/panvk/PanVK-LICENSE.txt"
+}
