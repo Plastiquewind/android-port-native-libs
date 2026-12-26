@@ -347,6 +347,17 @@ void retain_mapping(const std::pair<void*,uint32_t> &key,const Mapping &m) {
   try {if(!mappings.emplace(key,m).second)throw std::runtime_error("duplicate native lock");}
   catch(...){free_mapping(m);throw;}
 }
+/* A game may release a buffer or texture it still holds locked; Windows accepts that. The entries under that object's
+ * address go with its last public reference: a later object can get the same address, and its first lock would be
+ * refused as a second one. Nothing is written back. The guest has no wrapper left to unlock through by then. Not
+ * covered: a lock held through a texture's own surface when the texture's address is released, or the reverse, and
+ * an object DXVK keeps (bound, or a back buffer) that the guest gets again to unlock it. */
+void drop_mappings(void *p) {
+  for(auto it=mappings.lower_bound({p,0u});it!=mappings.end()&&it->first.first==p;it=mappings.erase(it)) {
+    static unsigned said;if(said++<16)void_dxvk_host_log("object released while locked: its lock entry is dropped");
+    free_mapping(it->second);
+  }
+}
 void flush_mapping(const Mapping &m) {
   if(m.readonly)return;auto *source=memory<const uint8_t>(m.guest,size_t(m.slice_pitch)*(m.slices-1)+size_t(m.row_pitch)*(m.rows-1)+m.row_bytes);
   for(uint32_t z=0;z<m.slices;++z)for(uint32_t y=0;y<m.rows;++y)memcpy(m.native+size_t(z)*m.slice_pitch+size_t(y)*m.row_pitch,source+size_t(z)*m.slice_pitch+size_t(y)*m.row_pitch,m.row_bytes);
@@ -358,7 +369,7 @@ void flush_mapping(const Mapping &m) {
 uint32_t buffer_lock(Context &c,bool unlock) {
   auto key=std::make_pair(c.self,0u);bool vertex=c.kind==Kind::IDirect3DVertexBuffer9;
   if(unlock){auto it=mappings.find(key);if(it==mappings.end())return D3DERR_INVALIDCALL;flush_mapping(it->second);HRESULT hr=vertex?static_cast<IDirect3DVertexBuffer9*>(c.self)->Unlock():static_cast<IDirect3DIndexBuffer9*>(c.self)->Unlock();if(SUCCEEDED(hr)){free_mapping(it->second);mappings.erase(it);}return hr;}
-  if(mappings.count(key))return D3DERR_INVALIDCALL;auto *out=memory<uint32_t>(c.a[2],1,true);if(!out)return D3DERR_INVALIDCALL;*out=0;
+  if(mappings.count(key)){static unsigned said;if(said++<16)void_dxvk_host_log("buffer lock refused: already locked");return D3DERR_INVALIDCALL;}auto *out=memory<uint32_t>(c.a[2],1,true);if(!out)return D3DERR_INVALIDCALL;*out=0;
   uint32_t total=0;if(vertex){D3DVERTEXBUFFER_DESC d;HRESULT hr=static_cast<IDirect3DVertexBuffer9*>(c.self)->GetDesc(&d);if(FAILED(hr))return hr;total=d.Size;}else{D3DINDEXBUFFER_DESC d;HRESULT hr=static_cast<IDirect3DIndexBuffer9*>(c.self)->GetDesc(&d);if(FAILED(hr))return hr;total=d.Size;}
   uint32_t offset=c.a[0],flags=c.a[3]&~uint32_t(D3DLOCK_READONLY),length=c.a[1]?c.a[1]:total-offset;if(offset>total||length>total-offset||!length)return D3DERR_INVALIDCALL;
   void *p=nullptr;HRESULT hr=vertex?static_cast<IDirect3DVertexBuffer9*>(c.self)->Lock(offset,c.a[1],&p,flags):static_cast<IDirect3DIndexBuffer9*>(c.self)->Lock(offset,c.a[1],&p,flags);
@@ -468,6 +479,7 @@ extern "C" uint32_t void_dxvk_native_release(void *p){
   if(!refs){
     auto it=device_windows.find(p);if(it!=device_windows.end()){ANativeWindow_release(it->second);device_windows.erase(it);}
     parameters.erase(p);
+    drop_mappings(p);
   }return refs;
 }
 static std::atomic<void(*)(double)> frame_rate_setter;
