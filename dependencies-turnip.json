@@ -55,6 +55,7 @@
  },
  "mesa_patches": {
   "patches/mesa/0001-turnip-wait-for-cp-writes-before-draws.patch": "c4dc58a444091fd5b59e4e932a07d3225646c0e07920de9fb72ffad4f395cae5",
-  "patches/mesa/0002-turnip-no-ubwc-on-a7xx.patch": "14564d4d2160650f1a966099e8e30cf55506b026cbab66502530bf4c4890c1fe"
+  "patches/mesa/0002-turnip-no-ubwc-on-a7xx.patch": "14564d4d2160650f1a966099e8e30cf55506b026cbab66502530bf4c4890c1fe",
+  "patches/mesa/0003-turnip-continue-after-gpu-hang.patch": "41707b6bf34064876f3521187809a9b1b247d2bb2f13947df0cb69c621a6ca34"
  }
 }

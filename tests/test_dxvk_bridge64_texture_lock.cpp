@@ -15,7 +15,8 @@ extern "C" void *void_dxvk64_guest_memory(uint64_t va, uint64_t n, int) {
   return fixture_memory.data() + va;
 }
 extern "C" uint64_t void_dxvk64_guest_alloc(uint64_t n) { uint64_t v = fixture_next; fixture_next = (fixture_next + n + 15) & ~15ull; return v; }
-extern "C" void void_dxvk64_guest_free(uint64_t) {}
+static uint64_t fixture_freed;
+extern "C" void void_dxvk64_guest_free(uint64_t va) { fixture_freed = va; }
 extern "C" void void_dxvk64_host_log(const char *s) { puts(s); }
 extern "C" void *void_dxvk64_unwrap_guest(uint64_t) { return nullptr; }
 extern "C" uint64_t void_dxvk64_wrap_native(unsigned, void *) { return 0; }
@@ -74,7 +75,30 @@ static bool writes_stick(FixtureSurface &s) {
   return s.data[5] == 0x77;
 }
 
+/* The guest may write a texel past the locked rect, in the row and the column after it (a glyph's border): those
+ * bytes fall inside the lock's own allocation and never reach the surface; unlock frees the allocation's start. */
+static void border_writes_stay_inside() {
+  FixtureSurface s(D3DPOOL_MANAGED);
+  uint64_t out = void_dxvk64_guest_alloc(sizeof(GuestLockedRect));
+  const uint64_t lock[] = { out, 0, 0 };
+  Context c{ Kind::IDirect3DSurface9, &s, 13, lock };
+  uint64_t base = fixture_next;
+  assert(!texture_lock(c, false));
+  auto &r = *memory<GuestLockedRect>(out, 1, true);
+  uint64_t margin = r.bits - base, length = 16 * 3 + 16, end = fixture_next;
+  assert(margin >= 16 + 16 && r.bits + length + 16 + 16 <= end);       /* a pitch and a texel on each side */
+  assert(r.bits - 16 - 4 >= base && r.bits % 16 == 0);
+  assert(memory<uint8_t>(r.bits - 1, 1)[0] == 0 && memory<uint8_t>(r.bits + length, 1)[0] == 0);   /* margins zeroed */
+  memory<uint8_t>(r.bits + 16 * 4 + 4, 1, true)[0] = 0x55;              /* the corner past the last texel */
+  memory<uint8_t>(r.bits - 16 - 4, 1, true)[0] = 0x55;                  /* the corner before the first */
+  const uint64_t unlock[] = { 0 };
+  Context u{ Kind::IDirect3DSurface9, &s, 14, unlock };
+  assert(!texture_lock(u, true) && fixture_freed == base && mappings.empty());
+  assert(s.data[63] == 63 && s.data[0] == 0);                            /* the surface is unchanged */
+}
+
 int main() {
+  border_writes_stay_inside();
   FixtureSurface managed(D3DPOOL_MANAGED), sysmem(D3DPOOL_SYSTEMMEM), gpu(D3DPOOL_DEFAULT);
   assert(writes_stick(managed) && !(managed.lock_flags & D3DLOCK_READONLY));
   assert(writes_stick(sysmem) && !(sysmem.lock_flags & D3DLOCK_READONLY));

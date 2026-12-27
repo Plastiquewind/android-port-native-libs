@@ -1,0 +1,448 @@
+diff --git a/src/freedreno/vulkan/tu_knl_kgsl.cc b/src/freedreno/vulkan/tu_knl_kgsl.cc
+index 849e8b2..3121ddb 100644
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -48,7 +48,7 @@ safe_ioctl(int fd, unsigned long request, void *arg)
+ }
+ 
+ static int
+-kgsl_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
++kgsl_context_create(struct tu_device *dev, uint32_t *context_id)
+ {
+    struct kgsl_drawctxt_create req = {
+       .flags = KGSL_CONTEXT_SAVE_GMEM |
+@@ -57,10 +57,21 @@ kgsl_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
+    };
+ 
+    int ret = safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_DRAWCTXT_CREATE, &req);
++   if (ret == 0)
++      *context_id = req.drawctxt_id;
++   return ret;
++}
++
++static int
++kgsl_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
++{
++   int ret = kgsl_context_create(dev, &queue->msm_queue_id);
+    if (ret)
+       return ret;
+ 
+-   queue->msm_queue_id = req.drawctxt_id;
++   p_atomic_set(&queue->kgsl_context, (uint64_t) queue->msm_queue_id);
++   queue->kgsl_recovery_window_ns = 0;
++   queue->kgsl_recoveries = 0;
+ 
+    return 0;
+ }
+@@ -827,23 +838,56 @@ kgsl_syncobj_dup(struct tu_device *device, const struct kgsl_syncobj *s, struct
+    return VK_SUCCESS;
+ }
+ 
++/* When a GPU hang cannot be repaired, the kernel resets the GPU and gives up on
++ * the context: everything queued on it is dropped, its timestamps are over and
++ * further submissions fail with EDEADLK. Buffers belong to the process and stay
++ * valid, so the queue goes on with a new context (kgsl_queue_recover). The
++ * kernel counts each context's timestamps from 1; the driver's own go on from
++ * the last one of the context before, and are translated here.
++ *
++ * Returns false when the timestamp belongs to an earlier, dead context, whose
++ * work is over.
++ */
++static bool
++kgsl_live_timestamp(uint64_t context, uint32_t timestamp, uint32_t *context_id, uint32_t *kernel_timestamp)
++{
++   const uint32_t base = context >> 32;
++
++   *context_id = (uint32_t) context;
++   *kernel_timestamp = timestamp - base;
++   return base == 0 || (int32_t) *kernel_timestamp > 0;
++}
++
+ static int
+-timestamp_to_fd(struct tu_queue *queue, uint32_t timestamp)
++timestamp_to_fd(struct tu_queue *queue, uint32_t driver_timestamp)
+ {
+-   int fd;
+-   struct kgsl_timestamp_event event = {
+-      .type = KGSL_TIMESTAMP_EVENT_FENCE,
+-      .timestamp = timestamp,
+-      .context_id = queue->msm_queue_id,
+-      .priv = &fd,
+-      .len = sizeof(fd),
+-   };
++   uint64_t context = p_atomic_read(&queue->kgsl_context);
+ 
+-   int ret = safe_ioctl(queue->device->fd, IOCTL_KGSL_TIMESTAMP_EVENT, &event);
+-   if (ret)
+-      return -1;
++   while (true) {
++      int fd;
++      uint32_t context_id, timestamp;
++
++      /* Timestamp 0 has passed on every context: a signaled fence. */
++      if (!kgsl_live_timestamp(context, driver_timestamp, &context_id, &timestamp))
++         timestamp = 0;
++
++      struct kgsl_timestamp_event event = {
++         .type = KGSL_TIMESTAMP_EVENT_FENCE,
++         .timestamp = timestamp,
++         .context_id = context_id,
++         .priv = &fd,
++         .len = sizeof(fd),
++      };
++
++      if (safe_ioctl(queue->device->fd, IOCTL_KGSL_TIMESTAMP_EVENT, &event) == 0)
++         return fd;
+ 
+-   return fd;
++      /* Again when the context was replaced in between. */
++      const uint64_t current = p_atomic_read(&queue->kgsl_context);
++      if (current == context)
++         return -1;
++      context = current;
++   }
+ }
+ 
+ static int
+@@ -900,6 +944,9 @@ kgsl_timestamp_error(
+    if (error == ETIMEDOUT)
+       return VK_TIMEOUT;
+ 
++   mesa_loge("KGSL: timestamp %s failed: context %u, timestamp %u, errno %d (%s)",
++             operation, context_id, timestamp, error, strerror(error));
++
+    /* - EPROTO - Device faulted since the last check;
+     * - ENOENT - Context has been detached.
+     */
+@@ -912,7 +959,8 @@ kgsl_timestamp_error(
+ }
+ 
+ static VkResult
+-kgsl_poll_timestamp(struct tu_device *device, unsigned int context_id, unsigned int timestamp)
++kgsl_poll_timestamp(struct tu_device *device, struct tu_queue *queue, uint64_t context,
++                    unsigned int context_id, unsigned int timestamp)
+ {
+    struct kgsl_cmdstream_readtimestamp_ctxtid read = {
+       .context_id = context_id,
+@@ -920,7 +968,8 @@ kgsl_poll_timestamp(struct tu_device *device, unsigned int context_id, unsigned
+    };
+ 
+    if (safe_ioctl(device->fd, IOCTL_KGSL_CMDSTREAM_READTIMESTAMP_CTXTID, &read))
+-      return vk_errorf(device, VK_ERROR_UNKNOWN, "KGSL timestamp read failed: context %u, timestamp %u, errno %d (%s)",
++      return p_atomic_read(&queue->kgsl_context) != context ? VK_SUCCESS :
++             vk_errorf(device, VK_ERROR_UNKNOWN, "KGSL timestamp read failed: context %u, timestamp %u, errno %d (%s)",
+                        context_id, timestamp, errno, strerror(errno));
+ 
+    return timestamp_cmp(read.timestamp, timestamp) ? VK_SUCCESS : VK_TIMEOUT;
+@@ -930,8 +979,14 @@ kgsl_poll_timestamp(struct tu_device *device, unsigned int context_id, unsigned
+  * which could lead to waiting substantially longer than requested
+  */
+ static VkResult
+-wait_timestamp_safe(struct tu_device *device, unsigned int context_id, unsigned int timestamp, uint64_t abs_timeout_ns)
++wait_timestamp_safe(struct tu_device *device, struct tu_queue *queue, uint32_t driver_timestamp, uint64_t abs_timeout_ns)
+ {
++   const uint64_t context = p_atomic_read(&queue->kgsl_context);
++   uint32_t context_id, timestamp;
++   if (!kgsl_live_timestamp(context, driver_timestamp, &context_id, &timestamp))
++      return VK_SUCCESS;
++
++   unsigned faults_reported = 0;
+    struct kgsl_device_waittimestamp_ctxtid wait = {
+       .context_id = context_id,
+       .timestamp = timestamp,
+@@ -940,7 +995,7 @@ wait_timestamp_safe(struct tu_device *device, unsigned int context_id, unsigned
+    while (true) {
+       int timeout_ms = get_relative_ms(abs_timeout_ns);
+       if (timeout_ms == 0)
+-         return kgsl_poll_timestamp(device, context_id, timestamp);
++         return kgsl_poll_timestamp(device, queue, context, context_id, timestamp);
+ 
+       wait.timeout = timeout_ms;
+       int ret = ioctl(device->fd, IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID, &wait);
+@@ -948,8 +1003,26 @@ wait_timestamp_safe(struct tu_device *device, unsigned int context_id, unsigned
+          return VK_SUCCESS;
+ 
+       const int error = errno;
+-      if (error != EINTR && error != EAGAIN)
+-         return kgsl_timestamp_error(device, context_id, timestamp, "wait", error);
++      if (error == EINTR || error == EAGAIN)
++         continue;
++
++      /* A GPU hang the kernel has dealt with, by repeating or skipping the
++       * command, is reported once, here or at a submission (see
++       * kgsl_submit_was_queued). The context goes on, so wait again.
++       */
++      if (error == EPROTO && faults_reported++ < 16) {
++         mesa_logw("KGSL: the GPU hung and the kernel repaired it; still waiting for timestamp %u on context %u",
++                   timestamp, context_id);
++         continue;
++      }
++
++      /* The context died, or was replaced since: its work is over. The next
++       * submission replaces it or reports the lost device.
++       */
++      if (error == EDEADLK || p_atomic_read(&queue->kgsl_context) != context)
++         return vk_device_is_lost(&device->vk) ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
++
++      return kgsl_timestamp_error(device, context_id, timestamp, "wait", error);
+    }
+ }
+ 
+@@ -959,7 +1032,7 @@ kgsl_queue_wait_fence(struct tu_queue *queue, uint32_t fence,
+ {
+    uint64_t abs_timeout_ns = os_time_get_absolute_timeout(timeout_ns);
+ 
+-   return wait_timestamp_safe(queue->device, queue->msm_queue_id, fence, abs_timeout_ns);
++   return wait_timestamp_safe(queue->device, queue, fence, abs_timeout_ns);
+ }
+ 
+ static VkResult
+@@ -1009,7 +1082,7 @@ kgsl_syncobj_wait(struct tu_device *device,
+       return VK_TIMEOUT;
+ 
+    case KGSL_SYNCOBJ_STATE_TS: {
+-      return wait_timestamp_safe(device, s->queue->msm_queue_id, s->timestamp, abs_timeout_ns);
++      return wait_timestamp_safe(device, s->queue, s->timestamp, abs_timeout_ns);
+    }
+ 
+    case KGSL_SYNCOBJ_STATE_FD: {
+@@ -1123,7 +1196,7 @@ kgsl_syncobj_wait_any(struct tu_device* device, struct kgsl_syncobj **syncobjs,
+    }
+ 
+    if (!use_poll) {
+-      result = wait_timestamp_safe(device, queue->msm_queue_id, lowest_timestamp, MIN2(abs_timeout_ns, INT64_MAX));
++      result = wait_timestamp_safe(device, queue, lowest_timestamp, MIN2(abs_timeout_ns, INT64_MAX));
+    } else {
+       int ret, i;
+ 
+@@ -1547,6 +1620,100 @@ kgsl_bind_finalize(struct tu_kgsl_queue_submit *submit)
+    }
+ }
+ 
++#define KGSL_MAX_RECOVERIES 5
++#define KGSL_RECOVERY_WINDOW_NS (60 * 1000000000ull)
++
++/* Replaces the queue's context after a submission failed because the kernel
++ * gave up on it (see kgsl_live_timestamp); the submission can then be repeated.
++ * Everything in flight is lost, and none of it is repeated: mostly a few
++ * frames, but also any uploads, layout transitions, clears and binds among
++ * them, and the results of their queries and events never arrive. That can
++ * leave wrong contents behind; the alternative is an application that has to
++ * start again, or that waits for ever because it does not handle a lost device.
++ * A GPU that hangs over and over is still reported as a lost device. Called
++ * with submit_mutex held.
++ */
++static bool
++kgsl_queue_recover(struct tu_queue *queue, int error)
++{
++   if (error != EDEADLK)
++      return false;
++
++   const uint64_t now = os_time_get_nano();
++   if (now - queue->kgsl_recovery_window_ns > KGSL_RECOVERY_WINDOW_NS) {
++      queue->kgsl_recovery_window_ns = now;
++      queue->kgsl_recoveries = 0;
++   }
++   if (queue->kgsl_recoveries >= KGSL_MAX_RECOVERIES)
++      return false;
++
++   /* The new context comes first, so that it cannot get the old one's id. */
++   uint32_t context_id;
++   if (kgsl_context_create(queue->device, &context_id))
++      return false;
++
++   struct kgsl_drawctxt_destroy destroy = {
++      .drawctxt_id = queue->msm_queue_id,
++   };
++   const uint32_t last = queue->fence == -1 ? 0 : (uint32_t) queue->fence;
++
++   queue->kgsl_recoveries++;
++   queue->msm_queue_id = context_id;
++   p_atomic_set(&queue->kgsl_context, (uint64_t) last << 32 | context_id);
++   safe_ioctl(queue->device->physical_device->local_fd, IOCTL_KGSL_DRAWCTXT_DESTROY, &destroy);
++
++   mesa_logw("KGSL: the GPU hung and the kernel dropped context %u after timestamp %u; continuing on context %u",
++             destroy.drawctxt_id, last, context_id);
++   return true;
++}
++
++/* The kernel timestamp of the last submission on the queue's context, 0 for none. */
++static uint32_t
++kgsl_last_timestamp(struct tu_queue *queue)
++{
++   const uint32_t base = p_atomic_read(&queue->kgsl_context) >> 32;
++   return queue->fence == -1 ? 0 : (uint32_t) queue->fence - base;
++}
++
++/* Whether a submission that failed with "error" was queued all the same; its
++ * kernel timestamp is then stored in "timestamp". "previous" is the kernel
++ * timestamp of the submission before it on this context, 0 for none.
++ *
++ * After a hang the kernel could repair, by repeating or skipping the command,
++ * the context stays usable. Some kernels report the past fault at a wait
++ * (wait_timestamp_safe); others queue the next submission as usual, but its
++ * ioctl returns EPROTO once. The kernel does not copy the results back when an ioctl
++ * fails, so the timestamp is read separately: submit_mutex is held, which makes
++ * the last timestamp queued on this context ours.
++ */
++static bool
++kgsl_submit_was_queued(struct tu_queue *queue, int error, uint32_t previous, uint32_t *timestamp)
++{
++   if (error != EPROTO) {
++      mesa_loge("KGSL: submission failed: context %u, errno %d (%s)",
++                queue->msm_queue_id, error, strerror(error));
++      return false;
++   }
++
++   struct kgsl_cmdstream_readtimestamp_ctxtid read = {
++      .context_id = queue->msm_queue_id,
++      .type = KGSL_TIMESTAMP_QUEUED,
++   };
++   const int ret = safe_ioctl(queue->device->fd, IOCTL_KGSL_CMDSTREAM_READTIMESTAMP_CTXTID, &read);
++
++   /* Nothing newer than the submission before: this one was not queued. */
++   if (ret || (int32_t) (read.timestamp - previous) <= 0) {
++      mesa_loge("KGSL: submission after a GPU hang was not queued: context %u, last timestamp %u, before it %u, %s",
++                queue->msm_queue_id, read.timestamp, previous, ret ? strerror(errno) : "read");
++      return false;
++   }
++
++   mesa_logw("KGSL: the GPU hung and the kernel repaired it; continuing at timestamp %u",
++             read.timestamp);
++   *timestamp = read.timestamp;
++   return true;
++}
++
+ static VkResult
+ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
+                   struct vk_sync_wait *waits, uint32_t wait_count,
+@@ -1687,8 +1854,9 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
+       break;
+ 
+    case KGSL_SYNCOBJ_STATE_TS:
+-      ts.context_id = wait_sync.queue->msm_queue_id;
+-      ts.timestamp = wait_sync.timestamp;
++      if (!kgsl_live_timestamp(p_atomic_read(&wait_sync.queue->kgsl_context), wait_sync.timestamp,
++                               &ts.context_id, &ts.timestamp))
++         break;
+ 
+       has_sync = true;
+       sync.type = KGSL_CMD_SYNCPOINT_TYPE_TIMESTAMP;
+@@ -1712,6 +1880,8 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
+    int ret;
+    uint32_t timestamp = 0;
+    uint64_t gpu_offset = 0;
++   /* A wait for this queue's own earlier work ends with its context. */
++   const bool own_sync = wait_sync.state == KGSL_SYNCOBJ_STATE_TS && wait_sync.queue == queue;
+ 
+    if (submit->bind_cmds.size == 0) {
+       struct kgsl_gpu_command req = {
+@@ -1735,11 +1905,19 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
+ 
+       ret = safe_ioctl(queue->device->physical_device->local_fd,
+                        IOCTL_KGSL_GPU_COMMAND, &req);
++      int error = errno;
++      if (ret && kgsl_queue_recover(queue, error)) {
++         req.context_id = queue->msm_queue_id;
++         if (own_sync)
++            req.numsyncs = 0;
++         ret = safe_ioctl(queue->device->physical_device->local_fd,
++                          IOCTL_KGSL_GPU_COMMAND, &req);
++         error = errno;
++      }
+ 
+-      const int error = errno;
+       /* EPROTO - Device faulted since the last check. */
+       profiling_submitted = profiling_buffer && (ret == 0 || error == EPROTO);
+-      if (ret) {
++      if (ret && !kgsl_submit_was_queued(queue, error, kgsl_last_timestamp(queue), &req.timestamp)) {
+          kgsl_syncobj_destroy(&wait_sync);
+          result = vk_device_set_lost(&queue->device->vk, "submit failed: %s\n", strerror(error));
+          goto fail_submit;
+@@ -1774,9 +1952,21 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
+          };
+          ret = safe_ioctl(queue->device->physical_device->local_fd,
+                           IOCTL_KGSL_GPU_AUX_COMMAND, &req);
++         int error = errno;
++         /* Not after the first bind: the ones before it would be missing. */
++         if (ret && i == 0 && kgsl_queue_recover(queue, error)) {
++            req.context_id = queue->msm_queue_id;
++            if (own_sync) {
++               req.flags &= ~KGSL_GPU_AUX_COMMAND_SYNC;
++               req.numsyncs = 0;
++            }
++            ret = safe_ioctl(queue->device->physical_device->local_fd,
++                             IOCTL_KGSL_GPU_AUX_COMMAND, &req);
++            error = errno;
++         }
+ 
+-         if (ret) {
+-            const int error = errno;
++         if (ret && !kgsl_submit_was_queued(queue, error, i ? timestamp : kgsl_last_timestamp(queue),
++                                            &req.timestamp)) {
+             kgsl_syncobj_destroy(&wait_sync);
+             result = vk_device_set_lost(&queue->device->vk, "bind submit failed: %s\n", strerror(error));
+             goto fail_submit;
+@@ -1821,6 +2011,7 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
+ 
+    kgsl_syncobj_destroy(&wait_sync);
+ 
++   timestamp += (uint32_t) (p_atomic_read(&queue->kgsl_context) >> 32);
+    p_atomic_set(&queue->fence, timestamp);
+ 
+    for (uint32_t i = 0; i < signal_count; i++) {
+@@ -1971,31 +2162,11 @@ kgsl_device_get_suspend_count(struct tu_device *dev, uint64_t *suspend_count)
+ static VkResult
+ kgsl_device_check_status(struct tu_device *device)
+ {
+-   for (unsigned i = 0; i < TU_MAX_QUEUE_FAMILIES; i++) {
+-      for (unsigned q = 0; q < device->queue_count[i]; q++) {
+-         /* Emulated queues share the real queue's context and have no
+-          * kernel submitqueue of their own, so skip them.
+-          */
+-         if (vk_queue_is_emulated(&device->queues[i][q].vk))
+-            continue;
+-
+-         /* KGSL's KGSL_PROP_GPU_RESET_STAT takes the u32 msm_queue_id and returns a
+-         * KGSL_CTX_STAT_* for the worst reset that happened since the last time it
+-         * was queried on that queue.
+-         */
+-         uint32_t value = device->queues[i][q].msm_queue_id;
+-         VkResult status = get_kgsl_prop(device->fd, KGSL_PROP_GPU_RESET_STAT,
+-                                       &value, sizeof(value));
+-         if (status != VK_SUCCESS)
+-            return vk_device_set_lost(&device->vk, "Failed to get GPU reset status");
+-
+-         if (value != KGSL_CTX_STAT_NO_ERROR &&
+-            value != KGSL_CTX_STAT_INNOCENT_CONTEXT_RESET_EXT) {
+-            return vk_device_set_lost(&device->vk, "GPU faulted or hung");
+-         }
+-      }
+-   }
+-
++   /* A context the kernel gave up on is not a lost device yet: the next
++    * submission replaces it, or reports the loss when that is not possible
++    * (kgsl_queue_recover). KGSL_PROP_GPU_RESET_STAT would only say here that
++    * the context was reset.
++    */
+    return VK_SUCCESS;
+ }
+ 
+diff --git a/src/freedreno/vulkan/tu_queue.h b/src/freedreno/vulkan/tu_queue.h
+index 48f2ea9..549e31f 100644
+--- a/src/freedreno/vulkan/tu_queue.h
++++ b/src/freedreno/vulkan/tu_queue.h
+@@ -26,6 +26,13 @@ struct tu_queue
+ 
+    enum tu_queue_type type;
+    uint32_t msm_queue_id;
++
++   /* KGSL: the kernel context (low half) and the timestamp its first submission
++    * follows (high half), replaced together when a dead context is replaced.
++    */
++   uint64_t kgsl_context;
++   uint64_t kgsl_recovery_window_ns;
++   uint32_t kgsl_recoveries;
+    uint32_t priority;
+ 
+    uint32_t sparse_queue_id;

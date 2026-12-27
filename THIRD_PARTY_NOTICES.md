@@ -67,3 +67,10 @@ folding loops, one walk for the expression folds, no unconditional trace). Every
 hash-pinned in `dependencies-vkd3d.json`, and `tools/build_vkd3d.py` rebuilds the library
 from it, so a changed vkd3d-shader can be built and linked in its place. The licence and
 the authors list are included in the APK's third-party components page.
+
+## PanVK for Arm Mali GPUs (optional)
+
+`tools/fetch_panvk.py` downloads the driver pinned in `dependencies-panvk.json`: PanVK faux123 universal 2.0.0, built by
+its author from Mesa 26.3.0-devel (`5a07217f`), the `mali_kbase` patches of zenithblue-oss/panvk-kbase-android and the
+author's own patches. MIT license, `reference/panvk/PanVK-LICENSE.txt`. It is distributed as its author published it;
+the author's own patches are not public as source.
