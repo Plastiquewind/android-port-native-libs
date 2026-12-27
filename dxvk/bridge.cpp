@@ -468,32 +468,46 @@ extern "C" int void_dxvk_native_set_frame_rate(double rate) {
   auto set=frame_rate_setter.load(std::memory_order_acquire);if(!set||!(rate>0))return 0;
   set(rate);return 1;
 }
-extern "C" uint32_t void_dxvk_native_create9(uint32_t sdk) {
+/* What bridge8.cpp shares with this file: the picture's size, and the counts of the frame line. */
+void void_dxvk_native_set_size(uint32_t w,uint32_t h){display_width=w;display_height=h;void_input_set_screen_size(int(w),int(h));}
+void void_dxvk_native_get_size(uint32_t &w,uint32_t &h){w=display_width;h=display_height;}
+void void_dxvk_native_count(bool draw){native_calls.fetch_add(1,std::memory_order_relaxed);if(draw)draw_calls.fetch_add(1,std::memory_order_relaxed);}
+void void_dxvk_native_sample(){sample_render_thread();}
+/* libdxvk_d3d9.so with the driver, the callbacks and the frame limit set up; NULL (and a line in the log) without it. Direct3D 8
+ * (bridge8.cpp) is a layer over the same library. */
+void *void_dxvk_native_library() {
   try {
     WorkerAffinityScope workers;
     setenv("DXVK_WSI_DRIVER","Android",1);setenv("DXVK_FORCE_WINDOWED","1",1);
     display_width=render_dimension("VOID_RENDER_WIDTH",640);display_height=render_dimension("VOID_RENDER_HEIGHT",480);
     if(const char *limit=getenv("VOID_FPS_LIMIT"))setenv("DXVK_FRAME_RATE",limit,1);
-    void *library=dlopen("libdxvk_d3d9.so",RTLD_NOW|RTLD_LOCAL);if(!library){void_dxvk_host_log(dlerror());return 0;}
+    void *library=dlopen("libdxvk_d3d9.so",RTLD_NOW|RTLD_LOCAL);if(!library){void_dxvk_host_log(dlerror());return nullptr;}
     if(const char *turnip=getenv("VOID_DXVK_TURNIP");turnip&&!strcmp(turnip,"1")) {
       Dl_info info{};char error[512]{};
-      if(!dladdr(reinterpret_cast<void*>(&void_dxvk_native_create9),&info)||!info.dli_fname){void_dxvk_host_log("Turnip cannot locate native library directory");return 0;}
+      if(!dladdr(reinterpret_cast<void*>(&void_dxvk_native_library),&info)||!info.dli_fname){void_dxvk_host_log("Turnip cannot locate native library directory");return nullptr;}
       std::string directory=info.dli_fname;auto slash=directory.find_last_of('/');
-      if(slash==std::string::npos){void_dxvk_host_log("Turnip native library directory is invalid");return 0;}
+      if(slash==std::string::npos){void_dxvk_host_log("Turnip native library directory is invalid");return nullptr;}
       directory.resize(slash);
       const char *custom=getenv("PORT_TURNIP_DRIVER");
       if(custom&&*custom)void_dxvk_host_log((std::string("Turnip: the launcher's own driver ")+custom).c_str());
       auto loader=void_open_turnip(directory.c_str(),custom,error,sizeof error);
       using SetLoader=void(*)(PFN_vkGetInstanceProcAddr);
       auto set_loader=reinterpret_cast<SetLoader>(dlsym(library,"void_dxvk_set_vulkan_loader"));
-      if(!loader||!set_loader){void_dxvk_host_log(loader?"DXVK custom-loader callback unavailable":error);return 0;}
+      if(!loader||!set_loader){void_dxvk_host_log(loader?"DXVK custom-loader callback unavailable":error);return nullptr;}
       set_loader(loader);void_dxvk_host_log("Using verified Turnip Vulkan1.3 custom driver; system driver retained");
     }
     using Callbacks=void(*)(int(*)(uint32_t*,uint32_t*,uint32_t*),void(*)(const void*,uint64_t,int32_t),void(*)());
     auto callbacks=reinterpret_cast<Callbacks>(dlsym(library,"void_dxvk_set_callbacks_v2"));
-    if(!callbacks){void_dxvk_host_log(dlerror());return 0;}
+    if(!callbacks){void_dxvk_host_log(dlerror());return nullptr;}
     callbacks([](uint32_t*w,uint32_t*h,uint32_t*r){*w=display_width.load();*h=display_height.load();*r=60u;return 1;},presented,[]{(void)void_native_worker_affinity_apply();});
     frame_rate_setter.store(reinterpret_cast<void(*)(double)>(dlsym(library,"void_dxvk_set_frame_rate")),std::memory_order_release);
+    return library;
+  }catch(const std::exception &e){void_dxvk_host_log(e.what());return nullptr;}
+}
+extern "C" uint32_t void_dxvk_native_create9(uint32_t sdk) {
+  try {
+    WorkerAffinityScope workers;
+    void *library=void_dxvk_native_library();if(!library)return 0;
     using Create=IDirect3D9*(*)(UINT);auto create=reinterpret_cast<Create>(dlsym(library,"Direct3DCreate9"));if(!create){void_dxvk_host_log(dlerror());return 0;}
     return wrap(create(sdk));
   }catch(const std::exception &e){void_dxvk_host_log(e.what());return 0;}

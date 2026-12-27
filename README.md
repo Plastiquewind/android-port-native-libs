@@ -6,7 +6,7 @@ tools, and each build tool writes its libraries and a receipt (hashes of its inp
 
 | Library | Built by | What it gives a port |
 | --- | --- | --- |
-| DXVK Native D3D9 (`libdxvk_d3d9.so`) and the port's bridge (`libport_dxvk.a`) | `tools/build_dxvk.py` | Direct3D 9 on Vulkan, with an Android WSI (`dxvk/wsi_android.cpp`) and the overlays in `dxvk/`: query pools, a persistent pipeline cache, scaled vertex formats in the shader, the query-wait policy. `dxvk/bridge.cpp` adapts DXVK's COM objects to x86 guest calls. |
+| DXVK Native D3D9 (`libdxvk_d3d9.so`) and the port's bridge (`libport_dxvk.a`) | `tools/build_dxvk.py` | Direct3D 9 on Vulkan, with an Android WSI (`dxvk/wsi_android.cpp`) and the overlays in `dxvk/`: query pools, a persistent pipeline cache, scaled vertex formats in the shader, the query-wait policy. `dxvk/bridge.cpp` adapts DXVK's COM objects to x86 guest calls. With `"direct3d8": true` in the game's `android/game/build.json`, also DXVK's Direct3D 8 (`libdxvk_d3d8.so`, a layer over the D3D9 library) with `dxvk/bridge8.cpp`, for a 32-bit guest. |
 | Mesa Turnip (`libport_turnip.so`) with libadrenotools and its hooks | `tools/build_turnip.py` | A current Vulkan driver for Adreno GPUs, loaded in place of the system driver (`dxvk/turnip.inc`) |
 | vkd3d-shader (`libvkd3d_shader.a`) | `tools/build_vkd3d.py` | HLSL compiled on the device (D3DXCompileShader), from the vendored source in `reference/vkd3d` |
 | OpenAL Soft with Oboe (`libopenal.so`), EAX enabled | `tools/build_native_audio.py` | Audio through AAudio, behind the host's DirectSound |

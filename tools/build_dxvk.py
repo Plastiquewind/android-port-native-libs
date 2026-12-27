@@ -24,6 +24,11 @@ NDK = SDK / "ndk/27.2.12479018"
 LLVM = NDK / "toolchains/llvm/prebuilt/windows-x86_64/bin"
 OVERLAY_TEXT = {}
 
+def direct3d8():
+    """Whether the game that holds this repository draws with Direct3D 8: "direct3d8": true in its android/game/build.json."""
+    path = local_paths.GAME / "android/game/build.json"
+    return path.is_file() and json.loads(path.read_text(encoding="utf-8")).get("direct3d8", False) is True
+
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -358,11 +363,16 @@ cpp_args = ['-fPIC', '{prefix_map}']
         env["GIT_CEILING_DIRECTORIES"] = str(WORK.parent)
         ninja = local_paths.ninja()
         env["PATH"] = os.pathsep.join([str(host_tools / "glslang/bin"), str(ninja.parent), local_paths.git_usr_bin(), env["PATH"]])
+        d3d8 = direct3d8()
+        if (OUT / "build.ninja").exists() and ("libdxvk_d3d8.so" in (OUT / "build.ninja").read_text(encoding="utf-8")) != d3d8:
+            run([sys.executable, "-m", "mesonbuild.mesonmain", "configure", OUT, f"-Denable_d3d8={str(d3d8).lower()}"], env=env)
         if not (OUT / "build.ninja").exists():
             run([sys.executable, "-m", "mesonbuild.mesonmain", "setup", OUT, WORK, "--cross-file", cross, "--buildtype", "release",
-                 "-Denable_dxgi=false", "-Denable_d3d11=false", "-Denable_d3d10=false", "-Denable_d3d9=true", "-Denable_d3d8=false"], env=env)
+                 "-Denable_dxgi=false", "-Denable_d3d11=false", "-Denable_d3d10=false", "-Denable_d3d9=true", f"-Denable_d3d8={str(d3d8).lower()}"], env=env)
         run([ninja, "-C", OUT, "-j", args.jobs], env=env)
         write(OUT / "libdxvk_d3d9.so", (OUT / "src/d3d9/libdxvk_d3d9.so").read_bytes())
+        if d3d8:
+            write(OUT / "libdxvk_d3d8.so", (OUT / "src/d3d8/libdxvk_d3d8.so").read_bytes())
     # Bridge compilation is independent of the large static game compilation.
     bridge = ROOT / "dxvk/bridge.cpp"
     if bridge.exists():
@@ -378,9 +388,16 @@ cpp_args = ['-fPIC', '{prefix_map}']
         if bridge64.exists():
             run([*command, "-c", bridge64, "-o", OUT / "bridge64.o"])
             objects.append(OUT / "bridge64.o")
+        if d3d8:                                                   # Direct3D 8 for a 32-bit guest
+            generate_dxvk_bridge.direct3d8()
+            run([*command, "-c", ROOT / "dxvk/bridge8.cpp", "-o", OUT / "bridge8.o"])
+            objects.append(OUT / "bridge8.o")
+        (OUT / "libport_dxvk.a").unlink(missing_ok=True)           # ar keeps the members of an earlier build otherwise
         run([LLVM / "llvm-ar.exe", "rcs", OUT / "libport_dxvk.a", *objects])
     write(OUT / "libc++_shared.so", (NDK / "toolchains/llvm/prebuilt/windows-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so").read_bytes())
     outputs = [p for p in [OUT / "libdxvk_d3d9.so", OUT / "libport_dxvk.a", OUT / "libc++_shared.so"] if p.exists()]
+    if d3d8:
+        outputs.append(OUT / "libdxvk_d3d8.so")
     receipt = {"upstream": "https://github.com/doitsujin/dxvk", "revision": REVISION, "target": "aarch64-linux-android29", "ndk": "27.2.12479018",
                "build_tool_sha256": sha(Path(__file__)), "compiler_sha256": sha(LLVM / "clang++.exe"), "wsi_sha256": sha(ROOT / "dxvk/wsi_android.cpp"),
                "worker_entry_callback_abi": 2,

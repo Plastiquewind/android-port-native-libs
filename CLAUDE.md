@@ -28,7 +28,7 @@ compile the production overlays with Visual Studio's clang on Windows and cross-
 - **Overlays, not forks.** Changes to DXVK live as overlay files in `dxvk/` (the bridge's generated parts come from
   `tools/generate_dxvk_bridge.py`); keep each overlay small and covered by a test.
 - **A fresh checkout must build.** Tools must not assume folders that `fetch_sources.py` has not created yet.
-- The bridge (`dxvk/bridge.cpp`) is driven by the host's `d3d9_dxvk.c` (`void_dxvk_*`): change both sides together
+- The bridge (`dxvk/bridge.cpp`; `dxvk/bridge8.cpp` for Direct3D 8, with the host's `d3d8_dxvk.inc`) is driven by the host's `d3d9_dxvk.c` (`void_dxvk_*`): change both sides together
   and run both repositories' tests, and the host's `check_host_generic.py --dir <this repository>/dxvk`.
 
 ## Rules for every change here
