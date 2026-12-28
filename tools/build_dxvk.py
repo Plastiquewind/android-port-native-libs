@@ -334,6 +334,12 @@ def main():
         replace(WORK / "src/dxvk/dxvk_presenter.cpp", "  Presenter::~Presenter() {\n", "  Presenter::~Presenter() {\n#if defined(__ANDROID__)\n    void_dxvk_native_present_notify(this, 0, VK_NOT_READY);\n#endif\n")
         replace(WORK / "src/dxvk/dxvk_presenter.cpp", "    // Try to acquire next image already", "#if defined(__ANDROID__)\n    if (frameId) void_dxvk_native_present_notify(this, frameId, status);\n#endif\n\n    // Try to acquire next image already")
         replace(WORK / "src/d3d9/d3d9_swapchain.cpp", "    if (status != VK_SUCCESS)\n      RecreateSwapChain();\n  }\n\n  void D3D9SwapChainEx::RecreateSwapChain()", "#if defined(DXVK_WSI_ANDROID)\n    if (status != VK_SUCCESS && status != VK_SUBOPTIMAL_KHR)\n#else\n    if (status != VK_SUCCESS)\n#endif\n      RecreateSwapChain();\n  }\n\n  void D3D9SwapChainEx::RecreateSwapChain()")
+        # DXVK 2.4.1's Direct3D 8 device takes one reference too many on every pixel shader and state block it creates. One
+        # of them is enough to keep the Direct3D 9 device alive after the game's last Release, and with it the swap chain on the
+        # Android window: the game's next CreateDevice (a new resolution) then fails, VK_ERROR_NATIVE_WINDOW_IN_USE_KHR.
+        replace(WORK / "src/d3d8/d3d8_device.cpp", "    d3d9::IDirect3DPixelShader9* pPixelShader;\n    \n", "    Com<d3d9::IDirect3DPixelShader9> pPixelShader;\n    \n")
+        replace(WORK / "src/d3d8/d3d8_device.cpp", "m_pixelShaders.push_back(pPixelShader);", "m_pixelShaders.push_back(std::move(pPixelShader));")
+        replace(WORK / "src/d3d8/d3d8_device.cpp", "std::forward_as_tuple(this, Type, pStateBlock9.ref())", "std::forward_as_tuple(this, Type, std::move(pStateBlock9))")
         panvk_overlay.apply(WORK, ROOT, replace, write)   # Mali with PanVK only: dxvk/panvk_tuning.h
         # Compare only final composed bytes; restoring a pristine shared header
         # before patching would unnecessarily invalidate every native DXVK TU.

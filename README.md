@@ -74,6 +74,7 @@ Paths in the receipts are relative to this repository's root.
 python -m unittest tests.test_dxvk_query_pools tests.test_dxvk_query_wait tests.test_dxvk_pipeline_cache_prune
 python -m unittest tests.test_dxvk_elements tests.test_dxvk_scaled_spirv tests.test_dxvk_frame_rate
 python -m unittest tests.test_dxvk_panvk
+python -m unittest tests.test_dxvk_bridge8 tests.test_dxvk_d3d8_references
 python -m unittest tests.test_etc2_shader_gpu      # on the phone in PORT_TEST_ANDROID
 python -m unittest tests.test_dxvk_partial_clear_gpu   # the same, with the built DXVK
 ```
