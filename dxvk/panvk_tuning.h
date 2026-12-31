@@ -3,8 +3,8 @@
  * behaviour: the switches below are all false there, and none of the code behind them runs.
  *
  * VOID_PANVK_TUNING takes switches away for a comparison: "0" turns all of them off, a list such as "-join,-etc2"
- * the named ones. shadowBoxes is different: it relies on how a game draws its shadow volumes, so it is off until a
- * port asks for it with VOID_SHADOW_VOLUME_BOXES=1. */
+ * the named ones. "newer" is off until the list asks for it with "+newer". shadowBoxes is different too: it relies on
+ * how a game draws its shadow volumes, so it is off until a port asks for it with VOID_SHADOW_VOLUME_BOXES=1. */
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -31,11 +31,16 @@ namespace dxvk {
     bool colors      = false;  // and so does one of part of the colour target, with or without depth
     bool submits     = false;  // DXVK's own choice when to submit work waits for the end of a pass
     bool areas       = false;  // a render pass covers no more than the viewport of its draws
-    bool newer       = false;  // driver switches for command-stream GPUs that its author leaves off
+    bool newer       = false;  // driver switches for command-stream GPUs that its author leaves off; only with "+newer"
 
     static bool named(const char* list, const char* name) {
       const std::string all = std::string(",") + (list ? list : "") + ",";
       return all.find(std::string(",-") + name + ",") != std::string::npos;
+    }
+
+    static bool added(const char* list, const char* name) {
+      const std::string all = std::string(",") + (list ? list : "") + ",";
+      return all.find(std::string(",+") + name + ",") != std::string::npos;
     }
 
     static bool disabled(const char* list) { return list && !std::strcmp(list, "0"); }
@@ -63,7 +68,7 @@ namespace dxvk {
       t.colors      = !named(list, "colors") && t.clears;
       t.submits     = !named(list, "submits") && t.join;   // which knows when a pass goes on
       t.areas       = !named(list, "areas");
-      t.newer       = !named(list, "newer");
+      t.newer       = added(list, "newer");   // no run on such a GPU has shown them to be safe
       return t;
     }
 
